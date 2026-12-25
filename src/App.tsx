@@ -1,64 +1,499 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Gamepad2, Sparkles, Blocks, Settings, UserRound, Play, Download, Cpu, HardDrive, ShieldCheck, WandSparkles, ChevronDown, Github } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  Play,
+  Users,
+  Settings,
+  Sparkles,
+  Package,
+  ChevronUp,
+  Check,
+  Plus,
+  Trash2,
+  Cpu,
+  Minus,
+  X,
+  RefreshCw,
+} from "lucide-react";
 
-type Tab = "Главная" | "Косметика" | "Моды" | "Профили" | "Настройки";
-const tabs: {name:Tab; icon:any}[] = [
-  {name:"Главная",icon:Gamepad2},{name:"Косметика",icon:Sparkles},{name:"Моды",icon:Blocks},{name:"Профили",icon:UserRound},{name:"Настройки",icon:Settings}
+interface Account {
+  username: string;
+  uuid: string;
+}
+
+interface LauncherConfig {
+  accounts: Account[];
+  active_username: string;
+  selected_version: string;
+  ram_mb: number;
+  java_path: string;
+}
+
+interface ProgressPayload {
+  stage: string;
+  percent: number;
+}
+
+const FABRIC_VERSIONS = [
+  { id: "1.16.5", label: "Minecraft 1.16.5" },
+  { id: "1.21.4", label: "Minecraft 1.21.4" },
+  { id: "1.21.11", label: "Minecraft 1.21.11" },
+  { id: "26.3", label: "Minecraft 26.3" },
 ];
 
 export default function App() {
-  const [tab,setTab] = useState<Tab>("Главная");
-  const [version,setVersion] = useState("1.21.4");
-  const [ram,setRam] = useState(4);
-  const [status,setStatus] = useState("Готов к запуску");
-  const [busy,setBusy] = useState(false);
+  const [tab, setTab] = useState<"play" | "accounts" | "mods" | "cosmetics" | "settings">("play");
+  const [config, setConfig] = useState<LauncherConfig | null>(null);
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [newNick, setNewNick] = useState("");
+  const [launching, setLaunching] = useState(false);
+  const [progress, setProgress] = useState<ProgressPayload | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string>("");
 
-  async function launch() {
-    setBusy(true); setStatus("Проверка среды запуска…");
+  useEffect(() => {
+    invoke<LauncherConfig>("load_config").then(setConfig).catch(console.error);
+    const unlisten = listen<ProgressPayload>("launch-progress", (event) => {
+      setProgress(event.payload);
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  const updateConfig = async (next: LauncherConfig) => {
+    setConfig(next);
+    await invoke("save_config", { config: next });
+  };
+
+  const handleAddAccount = async () => {
+    if (!config) return;
+    const clean = newNick.trim();
+    if (clean.length < 3 || clean.length > 16) {
+      setStatusMsg("Никнейм должен быть от 3 до 16 символов");
+      return;
+    }
+    if (config.accounts.some((a) => a.username.toLowerCase() === clean.toLowerCase())) {
+      setStatusMsg("Такой профиль уже существует");
+      return;
+    }
+    const acc = await invoke<Account>("create_offline_account", { username: clean });
+    const next: LauncherConfig = {
+      ...config,
+      accounts: [...config.accounts, acc],
+      active_username: acc.username,
+    };
+    await updateConfig(next);
+    setNewNick("");
+    setStatusMsg("");
+  };
+
+  const handleDeleteAccount = async (username: string) => {
+    if (!config || config.accounts.length <= 1) return;
+    const filtered = config.accounts.filter((a) => a.username !== username);
+    const nextActive =
+      config.active_username === username ? filtered[0].username : config.active_username;
+    await updateConfig({
+      ...config,
+      accounts: filtered,
+      active_username: nextActive,
+    });
+  };
+
+  const handleLaunch = async () => {
+    if (!config || launching) return;
+    setLaunching(true);
+    setStatusMsg("");
+    setProgress({ stage: "Подготовка к запуску...", percent: 2 });
     try {
-      // Rust-команда намеренно пока не запускает игру: безопасная заглушка до реализации
-      // загрузчика, авторизации и проверки выбранного игрового профиля.
-      const result = await invoke<string>("launcher_status");
-      setStatus(result);
-    } catch {
-      setStatus("Это демонстрационная сборка интерфейса. Игровой загрузчик ещё не подключён.");
-    } finally { setBusy(false); }
-  }
+      const res = await invoke<string>("launch_minecraft", { config });
+      setStatusMsg(res);
+    } catch (err) {
+      setStatusMsg(String(err));
+    } finally {
+      setLaunching(false);
+    }
+  };
 
-  return <div className="shell">
-    <aside className="sidebar">
-      <div className="brand"><div className="brand-mark">W</div><div><b>WIST</b><small>MINECRAFT LAUNCHER</small></div></div>
-      <div className="nav-label">WORKSPACE</div>
-      <nav>{tabs.map(({name,icon:Icon})=><button key={name} onClick={()=>setTab(name)} className={`nav-item ${tab===name?"active":""}`}><Icon size={18}/><span>{name}</span>{name==="Моды"&&<span className="nav-dot"/>}</button>)}</nav>
-      <div className="sidebar-bottom"><div className="profile-mini"><div className="avatar">W</div><div><b>Локальный профиль</b><small>Не авторизован</small></div><ChevronDown size={15}/></div><div className="build-tag">WIST PREVIEW <span>0.1.0</span></div></div>
-    </aside>
-    <main className="main">
-      <header className="topbar"><div className="crumb">WIST <span>/</span> {tab}</div><div className="top-actions"><span className="status-dot"/> Локальный режим <button className="icon-btn" title="Настройки" onClick={()=>setTab("Настройки")}><Settings size={17}/></button></div></header>
-      {tab==="Главная"&&<div className="content">
-        <section className="hero">
-          <div className="hero-art"><div className="orb orb-one"/><div className="orb orb-two"/><div className="mountain m1"/><div className="mountain m2"/><div className="hero-grid"/></div>
-          <div className="hero-content"><div className="eyebrow"><span className="eyebrow-line"/> YOUR WORLD. YOUR STYLE.</div><h1>Твоя игра.<br/><em>Твои правила.</em></h1><p>Один лаунчер для твоих миров, сборок и уникального стиля.</p><div className="hero-chips"><span><ShieldCheck size={14}/> Локальные профили</span><span><Sparkles size={14}/> WIST Cosmetics</span></div></div>
-          <div className="hero-version"><span>SELECTED VERSION</span><b>MINECRAFT JAVA</b><strong>{version}</strong></div>
-        </section>
-        <div className="section-head"><div><div className="eyebrow">QUICK START</div><h2>Продолжим приключение?</h2></div><span className="muted">Выбери версию и запускай</span></div>
-        <section className="launch-card">
-          <div className="game-icon"><Gamepad2 size={26}/></div><div className="launch-info"><b>Minecraft: Java Edition</b><span>{status}</span></div>
-          <label className="version-select"><span>ВЕРСИЯ</span><select value={version} onChange={e=>setVersion(e.target.value)}><option>1.21.4</option><option>1.21.1</option><option>1.20.1</option><option>1.19.2</option></select></label>
-          <button className="play-btn" onClick={launch} disabled={busy}><Play size={17} fill="currentColor"/>{busy?"ПОДОЖДИ":"ИГРАТЬ"}</button>
-        </section>
-        <div className="grid-two">
-          <section className="feature-card cosmetic-card"><div className="feature-icon purple"><WandSparkles size={19}/></div><div className="eyebrow">MAKE IT YOURS</div><h3>Твоя косметика</h3><p>Крылья, ауры, гало и эффекты — визуальные аксессуары для персонажа.</p><button className="text-link" onClick={()=>setTab("Косметика")}>Открыть гардероб <span>↗</span></button><div className="wing-art">✧</div></section>
-          <section className="feature-card mods-card"><div className="feature-icon blue"><Blocks size={19}/></div><div className="eyebrow">MODRINTH READY</div><h3>Сборки и моды</h3><p>Управление модификациями и отдельными профилями игры.</p><button className="text-link" onClick={()=>setTab("Моды")}>Перейти к модам <span>↗</span></button><div className="cube-art">▧</div></section>
+  const handleAutoJava = async () => {
+    if (!config) return;
+    const detected = await invoke<string>("auto_detect_java");
+    await updateConfig({ ...config, java_path: detected });
+  };
+
+  const minimizeWindow = () => getCurrentWindow().minimize();
+  const closeWindow = () => getCurrentWindow().close();
+
+  const currentVerObj =
+    FABRIC_VERSIONS.find((v) => v.id === config?.selected_version) || FABRIC_VERSIONS[1];
+
+  return (
+       <div className="window-shell">
+      <div className="titlebar" data-tauri-drag-region>
+        <div className="titlebar-brand" data-tauri-drag-region>
+          <span className="brand-dot" />
+          <span>WIST LAUNCHER</span>
+          <span className="version-pill">v0.2.0</span>
         </div>
-        <div className="footnote"><Cpu size={14}/> Лёгкий интерфейс · Кэширование ресурсов · Контроль памяти Minecraft</div>
-      </div>}
-      {tab!=="Главная"&&<div className="content subpage"><div className="eyebrow">WIST WORKSPACE</div><h1>{tab}</h1>
-        {tab==="Косметика"&&<><p className="sublead">Твой образ — твои правила. Косметика будет отображаться в игре через совместимый клиентский мод WIST Cosmetics.</p><div className="cosmetic-grid">{[["Ангельские крылья","3D-аксессуар на спину","✧"],["Аура Пустоты","Частицы вокруг персонажа","◉"],["Королевское гало","Эффект над головой","☼"],["Фиолетовый след","Эффект движения","〰"]].map(([a,b,c])=><div className="item-card" key={a}><div className="item-preview">{c}</div><b>{a}</b><small>{b}</small><span className="soon">СКОРО</span></div>)}</div></>}
-        {tab==="Моды"&&<><p className="sublead">Каталог Modrinth и управление модами будут подключены к игровым профилям.</p><div className="notice"><Blocks/><div><b>Интеграция Modrinth</b><p>В этой стартовой версии каталог пока не загружает реальные проекты. Следующий этап — API Modrinth, установка файлов и проверка совместимости.</p></div></div></>}
-        {tab==="Профили"&&<div className="notice"><UserRound/><div><b>Локальный профиль</b><p>Профили интерфейса доступны. Авторизация Microsoft и безопасное управление игровыми учётными записями ещё не реализованы.</p></div></div>}
-        {tab==="Настройки"&&<><p className="sublead">Настройки производительности для Windows 10.</p><div className="setting-row"><div><b>Память Minecraft</b><small>Максимальный объём RAM для игры</small></div><strong>{ram} ГБ</strong></div><input className="range" type="range" min="2" max="12" value={ram} onChange={e=>setRam(Number(e.target.value))}/><div className="setting-row"><div><b>Аппаратное ускорение интерфейса</b><small>Использовать ускорение графики WebView2</small></div><span className="enabled">ВКЛЮЧЕНО</span></div><div className="setting-row"><div><b>Фоновые эффекты</b><small>Снижать анимацию при неактивном окне</small></div><span className="enabled">УМНО</span></div></>}
-      </div>}
-    </main>
-  </div>;
+
+        <div className="window-controls">
+          <button className="win-btn" onClick={minimizeWindow} title="Свернуть">
+            <Minus size={14} />
+          </button>
+          <button className="win-btn close" onClick={closeWindow} title="Закрыть">
+            <X size={14} />
+          </button>
+        </div>
+      </div>
+
+      <div className="app-body">
+        <aside className="sidebar">
+          <div className="nav-list">
+            <button
+              className={`nav-item ${tab === "play" ? "active" : ""}`}
+              onClick={() => setTab("play")}
+            >
+              <Play size={18} />
+              <span>Главная</span>
+            </button>
+            <button
+              className={`nav-item ${tab === "accounts" ? "active" : ""}`}
+              onClick={() => setTab("accounts")}
+            >
+              <Users size={18} />
+              <span>Аккаунты</span>
+            </button>
+            <button
+              className={`nav-item ${tab === "mods" ? "active" : ""}`}
+              onClick={() => setTab("mods")}
+            >
+              <Package size={18} />
+              <span>Моды (Modrinth)</span>
+            </button>
+            <button
+              className={`nav-item ${tab === "cosmetics" ? "active" : ""}`}
+              onClick={() => setTab("cosmetics")}
+            >
+              <Sparkles size={18} />
+              <span>Косметика</span>
+            </button>
+            <button
+              className={`nav-item ${tab === "settings" ? "active" : ""}`}
+              onClick={() => setTab("settings")}
+            >
+              <Settings size={18} />
+              <span>Настройки</span>
+            </button>
+          </div>
+
+          {config && (
+            <div
+              className="active-profile-card"
+              onClick={() => setTab("accounts")}
+              style={{ cursor: "pointer" }}
+            >
+              <div className="avatar-box">
+                {config.active_username.slice(0, 1).toUpperCase()}
+              </div>
+              <div style={{ overflow: "hidden" }}>
+                <div
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 700,
+                    whiteSpace: "nowrap",
+                    textOverflow: "ellipsis",
+                    overflow: "hidden",
+                  }}
+                >
+                  {config.active_username}
+                </div>
+                <div style={{ fontSize: 11, color: "#c084fc" }}>
+                  Offline • Fabric {config.selected_version}
+                </div>
+              </div>
+            </div>
+          )}
+        </aside>
+
+        <main className="main-content">
+          {tab === "play" && config && (
+            <>
+              <div className="glass-card hero-card">
+                <div>
+                  <span className="version-pill" style={{ display: "inline-block", marginBottom: 14 }}>
+                    WIST ENGINE • OPTIMIZED JVM
+                  </span>
+                  <h1 style={{ fontSize: 32, fontWeight: 800, letterSpacing: "-0.02em", marginBottom: 10 }}>
+                    Добро пожаловать в WIST
+                  </h1>
+                  <p style={{ color: "rgba(255,255,255,0.7)", fontSize: 14, maxWidth: 540, lineHeight: 1.55 }}>
+                    Чистый и быстрый клиент Minecraft на базе загрузчика Fabric. Изолированные папки сборок,
+                    оптимизированный сборщик мусора G1GC для стабильного FPS и мгновенный старт.
+                  </p>
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12 }}>
+                  <div className="glass-card" style={{ padding: 14, background: "rgba(0,0,0,0.28)" }}>
+                    <div style={{ fontSize: 11, color: "rgba(255,255,255,0.5)", marginBottom: 4 }}>
+                      АКТИВНЫЙ ПРОФИЛЬ
+                    </div>
+                    <div style={{ fontSize: 15, fontWeight: 700 }}>{config.active_username}</div>
+                  </div>
+                  <div className="glass-card" style={{ padding: 14, background: "rgba(0,0,0,0.28)" }}>
+                    <div style={{ fontSize: 11, color: "rgba(255,255,255,0.5)", marginBottom: 4 }}>
+                      ВЫДЕЛЕНО ПАМЯТИ
+                    </div>
+                    <div style={{ fontSize: 15, fontWeight: 700 }}>{config.ram_mb} МБ RAM</div>
+                  </div>
+                  <div className="glass-card" style={{ padding: 14, background: "rgba(0,0,0,0.28)" }}>
+                    <div style={{ fontSize: 11, color: "rgba(255,255,255,0.5)", marginBottom: 4 }}>
+                      ПАПКА СБОРКИ
+                    </div>
+                    <div style={{ fontSize: 15, fontWeight: 700 }}>instances/{config.selected_version}</div>
+                  </div>
+                </div>
+              </div>
+
+              {(progress || statusMsg) && (
+                <div className="glass-card" style={{ padding: "14px 18px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+                    <span style={{ color: "#e9d5ff", fontWeight: 600 }}>
+                      {progress ? progress.stage : statusMsg}
+                    </span>
+                    {progress && (
+                      <span style={{ color: "#c084fc", fontWeight: 700 }}>{progress.percent}%</span>
+                    )}
+                  </div>
+                  {progress && (
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: `${progress.percent}%` }} />
+                    </div>
+                  )}
+                  {progress && statusMsg && (
+                    <div style={{ fontSize: 12, color: "#fca5a5", marginTop: 8 }}>{statusMsg}</div>
+                  )}
+                </div>
+              )}
+
+              <div className="launch-bar">
+                <div className="dropdown-wrapper">
+                  {dropdownOpen && (
+                    <div className="dropdown-menu">
+                      {FABRIC_VERSIONS.map((ver) => {
+                        const selected = ver.id === config.selected_version;
+                        return (
+                          <button
+                            key={ver.id}
+                            className={`dropdown-option ${selected ? "selected" : ""}`}
+                            onClick={() => {
+                              updateConfig({ ...config, selected_version: ver.id });
+                              setDropdownOpen(false);
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                              {selected ? <Check size={15} color="#c084fc" /> : <span style={{ width: 15 }} />}
+                              <span>{ver.id}</span>
+                            </div>
+                            <span className="fabric-badge">FABRIC</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <button
+                    className="dropdown-trigger"
+                    onClick={() => setDropdownOpen((prev) => !prev)}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <span style={{ fontWeight: 700, fontSize: 14 }}>{currentVerObj.id}</span>
+                      <span className="fabric-badge">FABRIC</span>
+                    </div>
+                    <ChevronUp
+                      size={16}
+                      style={{
+                        transform: dropdownOpen ? "rotate(180deg)" : "rotate(0deg)",
+                        transition: "transform 0.2s",
+                      }}
+                    />
+                  </button>
+                </div>
+
+                <button className="play-btn" onClick={handleLaunch} disabled={launching}>
+                  <Play size={18} fill="#ffffff" />
+                  <span>{launching ? "ЗАПУСК ИГРЫ..." : "ИГРАТЬ"}</span>
+                </button>
+              </div>
+            </>
+          )}
+
+          {tab === "accounts" && config && (
+            <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div>
+                <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 4 }}>Оффлайн-аккаунты</h2>
+                <p style={{ fontSize: 13, color: "rgba(255,255,255,0.65)" }}>
+                  Локальные профили со стандартным оффлайн-UUID для игры на серверах.
+                </p>
+              </div>
+
+              <div style={{ display: "flex", gap: 10 }}>
+                <input
+                  className="input-glass"
+                  style={{ userSelect: "text" }}
+                  placeholder="Введи никнейм (3–16 символов)..."
+                  value={newNick}
+                  onChange={(e) => setNewNick(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && handleAddAccount()}
+                />
+                <button className="btn-secondary" onClick={handleAddAccount}>
+                  <Plus size={16} />
+                  <span>Добавить</span>
+                </button>
+              </div>
+
+              {statusMsg && <div style={{ fontSize: 12, color: "#fca5a5" }}>{statusMsg}</div>}
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {config.accounts.map((acc) => {
+                  const isActive = acc.username === config.active_username;
+                  return (
+                    <div
+                      key={acc.username}
+                      className="glass-card"
+                      style={{
+                        padding: "12px 16px",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        borderColor: isActive ? "rgba(168, 85, 247, 0.65)" : "rgba(255,255,255,0.08)",
+                        background: isActive ? "rgba(147, 51, 234, 0.16)" : "rgba(0,0,0,0.25)",
+                      }}
+                    >
+                      <div
+                        style={{ display: "flex", alignItems: "center", gap: 12, cursor: "pointer", flex: 1 }}
+                        onClick={() => updateConfig({ ...config, active_username: acc.username })}
+                      >
+                        <div className="avatar-box">{acc.username.slice(0, 1).toUpperCase()}</div>
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: 14 }}>{acc.username}</div>
+                          <div style={{ fontSize: 11, color: "rgba(255,255,255,0.45)" }}>
+                            UUID: {acc.uuid}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        {isActive ? (
+                          <span className="version-pill">ВЫБРАН</span>
+                        ) : (
+                          <button
+                            className="btn-secondary"
+                            style={{ height: 34, padding: "0 12px" }}
+                            onClick={() => updateConfig({ ...config, active_username: acc.username })}
+                          >
+                            Выбрать
+                          </button>
+                        )}
+                        {config.accounts.length > 1 && (
+                          <button
+                            className="win-btn close"
+                            onClick={() => handleDeleteAccount(acc.username)}
+                            title="Удалить профиль"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {tab === "settings" && config && (
+            <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+              <div>
+                <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 4 }}>
+                  Настройки производительности и Java
+                </h2>
+                <p style={{ fontSize: 13, color: "rgba(255,255,255,0.65)" }}>
+                  Для 1.16.5 требуется Java 8 или 17, для 1.21.4 / 1.21.11 / 26.3 — Java 21 или новее.
+                </p>
+              </div>
+
+              <div>
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+                  <span style={{ fontSize: 14, fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
+                    <Cpu size={16} color="#c084fc" /> Выделенная оперативная память (RAM)
+                  </span>
+                  <span className="version-pill">{config.ram_mb} МБ</span>
+                </div>
+                <input
+                  type="range"
+                  min={1024}
+                  max={16384}
+                  step={512}
+                  value={config.ram_mb}
+                  onChange={(e) => updateConfig({ ...config, ram_mb: Number(e.target.value) })}
+                  style={{ width: "100%", accentColor: "#9333ea", cursor: "pointer" }}
+                />
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    fontSize: 11,
+                    color: "rgba(255,255,255,0.45)",
+                    marginTop: 4,
+                  }}
+                >
+                  <span>1024 МБ</span>
+                  <span>Рекомендуется: 4096 МБ</span>
+                  <span>16384 МБ</span>
+                </div>
+              </div>
+
+              <div>
+                <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 8 }}>
+                  Путь к исполняемому файлу javaw.exe
+                </div>
+                <div style={{ display: "flex", gap: 10 }}>
+                  <input
+                    className="input-glass"
+                    style={{ userSelect: "text" }}
+                    value={config.java_path}
+                    onChange={(e) => updateConfig({ ...config, java_path: e.target.value })}
+                    placeholder="C:\Program Files\Java\...\bin\javaw.exe"
+                  />
+                  <button className="btn-secondary" onClick={handleAutoJava}>
+                    <RefreshCw size={15} />
+                    <span>Автопоиск</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === "mods" && (
+            <div className="glass-card">
+              <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 6 }}>Каталог модов Modrinth</h2>
+              <p style={{ fontSize: 13, color: "rgba(255,255,255,0.65)" }}>
+                Ядро и запуск уже готовы — следующим шагом подключим сюда поиск и установку модов с Modrinth в 1 клик!
+              </p>
+            </div>
+          )}
+
+          {tab === "cosmetics" && (
+            <div className="glass-card">
+              <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 6 }}>WIST Косметика</h2>
+              <p style={{ fontSize: 13, color: "rgba(255,255,255,0.65)" }}>
+                Крылья, ауры и королевское гало подключим сразу после проверки запуска игры.
+              </p>
+            </div>
+          )}
+        </main>
+      </div>
+    </div>
+  );
 }
