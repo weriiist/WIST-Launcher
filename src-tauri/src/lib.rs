@@ -3,10 +3,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Semaphore;
 
@@ -52,12 +53,16 @@ pub struct ModrinthHit {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct LaunchProfileCache {
+    #[serde(default)]
+    cache_rev: u8,
     main_class: String,
     asset_index_id: String,
     classpath: Vec<String>,
     #[serde(default)]
     extra_jvm_args: Vec<String>,
 }
+
+const CURRENT_CACHE_REV: u8 = 2;
 
 #[derive(Serialize, Clone)]
 struct ProgressPayload {
@@ -260,7 +265,6 @@ fn auto_detect_java() -> String {
     detect_java_internal()
 }
 
-// Извлекает последний добавленный IP-адрес из servers.dat (NBT) или config.json
 #[tauri::command]
 fn get_last_visited_server(game_version: String, fallback: String) -> String {
     let servers_dat = get_base_dir()
@@ -311,7 +315,7 @@ fn clear_version_cache(game_version: String) -> Result<(), String> {
 #[tauri::command]
 async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec<ModrinthHit>, String> {
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.0")
+        .user_agent("WIST-Launcher/0.3.1")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -356,7 +360,7 @@ async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec
 #[tauri::command]
 async fn install_modrinth_mod(project_id: String, game_version: String) -> Result<String, String> {
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.0")
+        .user_agent("WIST-Launcher/0.3.1")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -492,6 +496,17 @@ fn maven_to_path(coords: &str) -> Option<String> {
     ))
 }
 
+fn is_windows_x64_artifact(path_str: &str) -> bool {
+    let lower = path_str.to_lowercase();
+    if lower.contains("arm64") || lower.contains("aarch64") || lower.contains("x86.jar") {
+        return false;
+    }
+    if lower.contains("natives-linux") || lower.contains("natives-macos") || lower.contains("natives-osx") {
+        return false;
+    }
+    true
+}
+
 fn escape_argfile_token(s: &str) -> String {
     let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{}\"", escaped)
@@ -530,7 +545,7 @@ async fn launch_minecraft(
     };
 
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.0")
+        .user_agent("WIST-Launcher/0.3.1")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -540,25 +555,21 @@ async fn launch_minecraft(
         config.java_path.clone()
     };
 
-    let profile_cache: LaunchProfileCache = if let Ok(cached_str) = fs::read_to_string(&cache_file) {
+    let mut cached_ok: Option<LaunchProfileCache> = None;
+    if let Ok(cached_str) = fs::read_to_string(&cache_file) {
         if let Ok(parsed) = serde_json::from_str::<LaunchProfileCache>(&cached_str) {
-            if parsed.classpath.iter().all(|p| Path::new(p).exists()) {
+            if parsed.cache_rev == CURRENT_CACHE_REV
+                && parsed.classpath.iter().all(|p| Path::new(p).exists())
+            {
                 emit("Мгновенный старт из кэша WIST...", 95);
-                parsed
-            } else {
-                build_and_cache_profile(
-                    &client,
-                    &game_version,
-                    &versions_dir,
-                    &libs_dir,
-                    &natives_dir,
-                    &assets_dir,
-                    &cache_file,
-                    &emit,
-                )
-                .await?
+                cached_ok = Some(parsed);
             }
-        } else {
+        }
+    }
+
+    let profile_cache = match cached_ok {
+        Some(c) => c,
+        None => {
             build_and_cache_profile(
                 &client,
                 &game_version,
@@ -571,18 +582,6 @@ async fn launch_minecraft(
             )
             .await?
         }
-    } else {
-        build_and_cache_profile(
-            &client,
-            &game_version,
-            &versions_dir,
-            &libs_dir,
-            &natives_dir,
-            &assets_dir,
-            &cache_file,
-            &emit,
-        )
-        .await?
     };
 
     emit("Запуск Minecraft с ультра-оптимизацией...", 98);
@@ -604,9 +603,7 @@ async fn launch_minecraft(
         "-XX:+UseG1GC".to_string(),
         "-XX:+ParallelRefProcEnabled".to_string(),
         "-XX:MaxGCPauseMillis=40".to_string(),
-        "-XX:+UnlockExperimentalVMOptions".to_string(),
         "-XX:+DisableExplicitGC".to_string(),
-        "-XX:+AlwaysPreTouch".to_string(),
         "-XX:+TieredCompilation".to_string(),
         "-XX:TieredStopAtLevel=4".to_string(),
         "-XX:G1NewSizePercent=20".to_string(),
@@ -615,7 +612,7 @@ async fn launch_minecraft(
         "-Dfml.ignoreInvalidMinecraftCertificates=true".to_string(),
         format!("-Djava.library.path={}", natives_dir.to_string_lossy()),
         "-Dminecraft.launcher.brand=WIST-Launcher".to_string(),
-        "-Dminecraft.launcher.version=0.3.0".to_string(),
+        "-Dminecraft.launcher.version=0.3.1".to_string(),
     ];
 
     for extra in &profile_cache.extra_jvm_args {
@@ -685,6 +682,20 @@ async fn launch_minecraft(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Не удалось запустить Java ({}). Ошибка: {}", java_bin, e))?;
+
+    // Проверяем первые 1.5 секунды: если JVM сразу упала, показываем причину на экране
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    if let Ok(Some(status)) = child.try_wait() {
+        let mut err_out = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut err_out);
+        }
+        let first_line = err_out
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("Процесс Java завершился сразу после запуска");
+        return Err(format!("Ошибка запуска ({}): {}", status, first_line));
+    }
 
     emit("Игра запущена!", 100);
     let _ = app.emit("game-state", true);
@@ -833,10 +844,34 @@ async fn build_and_cache_profile(
                     artifact.get("path").and_then(|v| v.as_str()),
                     artifact.get("url").and_then(|v| v.as_str()),
                 ) {
+                    if !is_windows_x64_artifact(path_str) {
+                        continue;
+                    }
                     let target = libs_dir.join(path_str);
                     download_if_missing(client, url, &target).await?;
                     if seen_libs.insert(path_str.to_string()) {
                         classpath.push(target.to_string_lossy().to_string());
+                    }
+                    if path_str.contains("natives-windows") {
+                        if let Ok(zip_bytes) = fs::read(&target) {
+                            if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(zip_bytes)) {
+                                for i in 0..archive.len() {
+                                    if let Ok(mut file) = archive.by_index(i) {
+                                        let out_name = file.name().to_string();
+                                        if out_name.ends_with(".dll") {
+                                            if let Some(fname) = Path::new(&out_name).file_name() {
+                                                let out_path = natives_dir.join(fname);
+                                                if !out_path.exists() {
+                                                    if let Ok(mut out_f) = fs::File::create(&out_path) {
+                                                        let _ = std::io::copy(&mut file, &mut out_f);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -950,6 +985,7 @@ async fn build_and_cache_profile(
         .to_string();
 
     let cache = LaunchProfileCache {
+        cache_rev: CURRENT_CACHE_REV,
         main_class,
         asset_index_id,
         classpath,
