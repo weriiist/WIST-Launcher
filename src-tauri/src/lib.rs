@@ -152,7 +152,6 @@ async fn ensure_zulu_java(
     let major = required_java_major(game_version);
     let runtime_dir = get_base_dir().join("runtime").join(format!("zulu-{}", major));
 
-    // Удаляем ошибочную CRaC-сборку, если она была скачана ранее
     if let Ok(entries) = fs::read_dir(&runtime_dir) {
         for entry in entries.flatten() {
             if entry.file_name().to_string_lossy().to_lowercase().contains("crac") {
@@ -336,7 +335,7 @@ fn clear_version_cache(game_version: String) -> Result<(), String> {
 #[tauri::command]
 async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec<ModrinthHit>, String> {
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.5")
+        .user_agent("WIST-Launcher/0.3.6")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -381,7 +380,7 @@ async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec
 #[tauri::command]
 async fn install_modrinth_mod(project_id: String, game_version: String) -> Result<String, String> {
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.5")
+        .user_agent("WIST-Launcher/0.3.6")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -528,11 +527,6 @@ fn is_windows_x64_artifact(path_str: &str) -> bool {
     true
 }
 
-fn escape_argfile_token(s: &str) -> String {
-    let forward = s.replace('\\', "/").replace('"', "\\\"");
-    format!("\"{}\"", forward)
-}
-
 #[tauri::command]
 async fn launch_minecraft(
     app: AppHandle,
@@ -566,7 +560,7 @@ async fn launch_minecraft(
     };
 
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.5")
+        .user_agent("WIST-Launcher/0.3.6")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -618,42 +612,42 @@ async fn launch_minecraft(
         });
 
     let cp_joined = profile_cache.classpath.join(";");
-    let mut jvm_args: Vec<String> = vec![
-        format!("-Xmx{}M", config.ram_mb),
-        format!("-Xms{}M", (config.ram_mb / 2).max(512)),
-        "-XX:+UseG1GC".to_string(),
-        "-XX:MaxGCPauseMillis=40".to_string(),
-        format!("-Djava.library.path={}", natives_dir.to_string_lossy()),
-        "-Dminecraft.launcher.brand=WIST-Launcher".to_string(),
-        "-Dminecraft.launcher.version=0.3.5".to_string(),
-    ];
+    let mut cmd = Command::new(&java_bin);
+    cmd.current_dir(&instance_dir)
+        .env("CLASSPATH", &cp_joined)
+        .arg(format!("-Xmx{}M", config.ram_mb))
+        .arg(format!("-Xms{}M", (config.ram_mb / 2).max(512)))
+        .arg("-XX:+UseG1GC")
+        .arg("-XX:MaxGCPauseMillis=40")
+        .arg(format!("-Djava.library.path={}", natives_dir.to_string_lossy()))
+        .arg("-Dminecraft.launcher.brand=WIST-Launcher")
+        .arg("-Dminecraft.launcher.version=0.3.6");
 
     for extra in &profile_cache.extra_jvm_args {
         let trimmed = extra.trim();
         if trimmed.starts_with("-DFabricMcEmu=") {
-            jvm_args.push("-DFabricMcEmu=net.minecraft.client.main.Main".to_string());
+            cmd.arg("-DFabricMcEmu=net.minecraft.client.main.Main");
         }
     }
 
-    jvm_args.push("-cp".to_string());
-    jvm_args.push(cp_joined);
-    jvm_args.push(profile_cache.main_class.clone());
-    jvm_args.push("--username".to_string());
-    jvm_args.push(active_acc.username.clone());
-    jvm_args.push("--version".to_string());
-    jvm_args.push(format!("WIST-Fabric-{}", game_version));
-    jvm_args.push("--gameDir".to_string());
-    jvm_args.push(instance_dir.to_string_lossy().to_string());
-    jvm_args.push("--assetsDir".to_string());
-    jvm_args.push(assets_dir.to_string_lossy().to_string());
-    jvm_args.push("--assetIndex".to_string());
-    jvm_args.push(profile_cache.asset_index_id.clone());
-    jvm_args.push("--uuid".to_string());
-    jvm_args.push(active_acc.uuid.clone());
-    jvm_args.push("--accessToken".to_string());
-    jvm_args.push("0".to_string());
-    jvm_args.push("--userType".to_string());
-    jvm_args.push("legacy".to_string());
+    cmd.arg(&profile_cache.main_class)
+        .arg("--username")
+        .arg(&active_acc.username)
+        .arg("--version")
+        .arg(format!("WIST-Fabric-{}", game_version))
+        .arg("--gameDir")
+        .arg(instance_dir.to_string_lossy().to_string())
+        .arg("--assetsDir")
+        .arg(assets_dir.to_string_lossy().to_string())
+        .arg("--assetIndex")
+        .arg(&profile_cache.asset_index_id)
+        .arg("--uuid")
+        .arg(&active_acc.uuid)
+        .arg("--accessToken")
+        .arg("0")
+        .arg("--userType")
+        .arg("legacy")
+        .stderr(Stdio::piped());
 
     if let Some(srv) = server_address {
         let trimmed = srv.trim();
@@ -662,31 +656,15 @@ async fn launch_minecraft(
             let _ = save_config(config.clone());
             if game_version == "1.16.5" {
                 let parts: Vec<&str> = trimmed.split(':').collect();
-                jvm_args.push("--server".to_string());
-                jvm_args.push(parts[0].to_string());
+                cmd.arg("--server").arg(parts[0]);
                 if parts.len() > 1 {
-                    jvm_args.push("--port".to_string());
-                    jvm_args.push(parts[1].to_string());
+                    cmd.arg("--port").arg(parts[1]);
                 }
             } else {
-                jvm_args.push("--quickPlayMultiplayer".to_string());
-                jvm_args.push(trimmed.to_string());
+                cmd.arg("--quickPlayMultiplayer").arg(trimmed);
             }
         }
     }
-
-    let argfile_path = versions_dir.join("launch_args.txt");
-    let argfile_content = jvm_args
-        .iter()
-        .map(|a| escape_argfile_token(a))
-        .collect::<Vec<_>>()
-        .join("\n");
-    fs::write(&argfile_path, argfile_content).map_err(|e| e.to_string())?;
-
-    let mut cmd = Command::new(&java_bin);
-    cmd.current_dir(&instance_dir)
-        .arg(format!("@{}", argfile_path.to_string_lossy()))
-        .stderr(Stdio::piped());
 
     #[cfg(target_os = "windows")]
     if config.high_priority {
@@ -706,7 +684,7 @@ async fn launch_minecraft(
         let first_line = err_out
             .lines()
             .find(|l| !l.trim().is_empty())
-            .unwrap_or("JVM отклонила параметры запуска (попробуй снизить RAM до 3072 МБ)");
+            .unwrap_or("JVM завершилась сразу после запуска");
         return Err(format!("Ошибка JVM ({}): {}", status, first_line));
     }
 
