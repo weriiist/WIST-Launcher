@@ -62,7 +62,7 @@ struct LaunchProfileCache {
     extra_jvm_args: Vec<String>,
 }
 
-const CURRENT_CACHE_REV: u8 = 2;
+const CURRENT_CACHE_REV: u8 = 4;
 
 #[derive(Serialize, Clone)]
 struct ProgressPayload {
@@ -221,7 +221,9 @@ async fn ensure_zulu_java(
 fn load_config() -> LauncherConfig {
     let cfg_path = get_base_dir().join("config.json");
     if let Ok(data) = fs::read_to_string(&cfg_path) {
-        if let Ok(cfg) = serde_json::from_str::<LauncherConfig>(&data) {
+        if let Ok(mut cfg) = serde_json::from_str::<LauncherConfig>(&data) {
+            cfg.auto_java = true;
+            cfg.high_priority = true;
             return cfg;
         }
     }
@@ -233,7 +235,7 @@ fn load_config() -> LauncherConfig {
         }],
         active_username: default_user,
         selected_version: "1.21.4".to_string(),
-        ram_mb: 4096,
+        ram_mb: 3072,
         java_path: detect_java_internal(),
         auto_java: true,
         high_priority: true,
@@ -315,7 +317,7 @@ fn clear_version_cache(game_version: String) -> Result<(), String> {
 #[tauri::command]
 async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec<ModrinthHit>, String> {
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.1")
+        .user_agent("WIST-Launcher/0.3.3")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -360,7 +362,7 @@ async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec
 #[tauri::command]
 async fn install_modrinth_mod(project_id: String, game_version: String) -> Result<String, String> {
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.1")
+        .user_agent("WIST-Launcher/0.3.3")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -545,7 +547,7 @@ async fn launch_minecraft(
     };
 
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.1")
+        .user_agent("WIST-Launcher/0.3.3")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -604,20 +606,19 @@ async fn launch_minecraft(
         "-XX:+ParallelRefProcEnabled".to_string(),
         "-XX:MaxGCPauseMillis=40".to_string(),
         "-XX:+DisableExplicitGC".to_string(),
-        "-XX:+TieredCompilation".to_string(),
-        "-XX:TieredStopAtLevel=4".to_string(),
         "-XX:G1NewSizePercent=20".to_string(),
         "-XX:G1ReservePercent=20".to_string(),
         "-XX:G1HeapRegionSize=32M".to_string(),
         "-Dfml.ignoreInvalidMinecraftCertificates=true".to_string(),
         format!("-Djava.library.path={}", natives_dir.to_string_lossy()),
         "-Dminecraft.launcher.brand=WIST-Launcher".to_string(),
-        "-Dminecraft.launcher.version=0.3.1".to_string(),
+        "-Dminecraft.launcher.version=0.3.3".to_string(),
     ];
 
     for extra in &profile_cache.extra_jvm_args {
-        if !jvm_args.contains(extra) {
-            jvm_args.push(extra.clone());
+        let trimmed = extra.trim();
+        if trimmed.starts_with("-DFabricMcEmu=") {
+            jvm_args.push("-DFabricMcEmu=net.minecraft.client.main.Main".to_string());
         }
     }
 
@@ -683,7 +684,6 @@ async fn launch_minecraft(
         .spawn()
         .map_err(|e| format!("Не удалось запустить Java ({}). Ошибка: {}", java_bin, e))?;
 
-    // Проверяем первые 1.5 секунды: если JVM сразу упала, показываем причину на экране
     tokio::time::sleep(Duration::from_millis(1500)).await;
     if let Ok(Some(status)) = child.try_wait() {
         let mut err_out = String::new();
@@ -693,8 +693,8 @@ async fn launch_minecraft(
         let first_line = err_out
             .lines()
             .find(|l| !l.trim().is_empty())
-            .unwrap_or("Процесс Java завершился сразу после запуска");
-        return Err(format!("Ошибка запуска ({}): {}", status, first_line));
+            .unwrap_or("JVM отклонила параметры запуска (попробуй снизить RAM до 3072 МБ)");
+        return Err(format!("Ошибка JVM ({}): {}", status, first_line));
     }
 
     emit("Игра запущена!", 100);
