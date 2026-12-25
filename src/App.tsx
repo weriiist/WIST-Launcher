@@ -8,6 +8,7 @@ import {
   Settings,
   Sparkles,
   Package,
+  Layers,
   ChevronUp,
   Check,
   Plus,
@@ -16,6 +17,11 @@ import {
   Minus,
   X,
   RefreshCw,
+  Search,
+  Download,
+  Globe,
+  Zap,
+  ShieldCheck,
 } from "lucide-react";
 
 interface Account {
@@ -29,6 +35,19 @@ interface LauncherConfig {
   selected_version: string;
   ram_mb: number;
   java_path: string;
+  auto_java: boolean;
+  high_priority: boolean;
+  close_on_launch: boolean;
+  last_server: string;
+}
+
+interface ModrinthHit {
+  project_id: string;
+  slug: string;
+  title: string;
+  description: string;
+  icon_url: string | null;
+  downloads: number;
 }
 
 interface ProgressPayload {
@@ -44,37 +63,137 @@ const FABRIC_VERSIONS = [
 ];
 
 export default function App() {
-  const [tab, setTab] = useState<"play" | "accounts" | "mods" | "cosmetics" | "settings">("play");
+  const [tab, setTab] = useState<"play" | "accounts" | "mods" | "modpacks" | "cosmetics" | "settings">("play");
   const [config, setConfig] = useState<LauncherConfig | null>(null);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [newNick, setNewNick] = useState("");
   const [launching, setLaunching] = useState(false);
+  const [gameRunning, setGameRunning] = useState(false);
   const [progress, setProgress] = useState<ProgressPayload | null>(null);
   const [statusMsg, setStatusMsg] = useState<string>("");
+  const [statusIsError, setStatusIsError] = useState(false);
+
+  const [lastServer, setLastServer] = useState<string>("");
+  const [editingServer, setEditingServer] = useState(false);
+  const [serverDraft, setServerDraft] = useState("");
+
+  const [modQuery, setModQuery] = useState("");
+  const [modResults, setModResults] = useState<ModrinthHit[]>([]);
+  const [installedMods, setInstalledMods] = useState<string[]>([]);
+  const [searchingMods, setSearchingMods] = useState(false);
+  const [installingId, setInstallingId] = useState<string | null>(null);
+  const [modMsg, setModMsg] = useState<string>("");
 
   useEffect(() => {
-    invoke<LauncherConfig>("load_config").then(setConfig).catch(console.error);
-    const unlisten = listen<ProgressPayload>("launch-progress", (event) => {
+    invoke<LauncherConfig>("load_config")
+      .then((cfg) => {
+        setConfig(cfg);
+        invoke<string>("get_last_visited_server", {
+          gameVersion: cfg.selected_version,
+          fallback: cfg.last_server || "",
+        }).then((srv) => {
+          setLastServer(srv);
+          setServerDraft(srv);
+        });
+      })
+      .catch(console.error);
+
+    const unlistenProgress = listen<ProgressPayload>("launch-progress", (event) => {
       setProgress(event.payload);
     });
+    const unlistenState = listen<boolean>("game-state", (event) => {
+      setGameRunning(event.payload);
+      if (!event.payload) {
+        setProgress(null);
+      }
+    });
+
     return () => {
-      unlisten.then((fn) => fn());
+      unlistenProgress.then((fn) => fn());
+      unlistenState.then((fn) => fn());
     };
   }, []);
+
+  useEffect(() => {
+    if (!config) return;
+    invoke<string>("get_last_visited_server", {
+      gameVersion: config.selected_version,
+      fallback: config.last_server || "",
+    }).then((srv) => {
+      setLastServer(srv);
+      setServerDraft(srv);
+    });
+    if (tab === "mods") {
+      refreshInstalledMods(config.selected_version);
+      if (modResults.length === 0) {
+        handleSearchMods("", config.selected_version);
+      }
+    }
+  }, [config?.selected_version, tab]);
 
   const updateConfig = async (next: LauncherConfig) => {
     setConfig(next);
     await invoke("save_config", { config: next });
   };
 
+  const refreshInstalledMods = async (ver: string) => {
+    const list = await invoke<string[]>("list_installed_mods", { gameVersion: ver });
+    setInstalledMods(list);
+  };
+
+  const handleSearchMods = async (q = modQuery, ver = config?.selected_version || "1.21.4") => {
+    setSearchingMods(true);
+    setModMsg("");
+    try {
+      const hits = await invoke<ModrinthHit[]>("search_modrinth_mods", {
+        query: q,
+        gameVersion: ver,
+      });
+      setModResults(hits);
+    } catch (e) {
+      setModMsg(String(e));
+    } finally {
+      setSearchingMods(false);
+    }
+  };
+
+  const handleInstallMod = async (projectId: string, title: string) => {
+    if (!config || installingId) return;
+    setInstallingId(projectId);
+    setModMsg("");
+    try {
+      const file = await invoke<string>("install_modrinth_mod", {
+        projectId,
+        gameVersion: config.selected_version,
+      });
+      setModMsg(`Установлен: ${title} (${file})`);
+      await refreshInstalledMods(config.selected_version);
+    } catch (e) {
+      setModMsg(String(e));
+    } finally {
+      setInstallingId(null);
+    }
+  };
+
+  const handleDeleteMod = async (filename: string) => {
+    if (!config) return;
+    await invoke("delete_installed_mod", {
+      gameVersion: config.selected_version,
+      filename,
+    });
+    await refreshInstalledMods(config.selected_version);
+  };
+
   const handleAddAccount = async () => {
     if (!config) return;
     const clean = newNick.trim();
     if (clean.length < 3 || clean.length > 16) {
+      setStatusIsError(true);
       setStatusMsg("Никнейм должен быть от 3 до 16 символов");
       return;
     }
     if (config.accounts.some((a) => a.username.toLowerCase() === clean.toLowerCase())) {
+      setStatusIsError(true);
       setStatusMsg("Такой профиль уже существует");
       return;
     }
@@ -101,19 +220,34 @@ export default function App() {
     });
   };
 
-  const handleLaunch = async () => {
-    if (!config || launching) return;
+  const handleLaunch = async (serverToJoin?: string) => {
+    if (!config || launching || gameRunning) return;
     setLaunching(true);
     setStatusMsg("");
-    setProgress({ stage: "Подготовка к запуску...", percent: 2 });
+    setStatusIsError(false);
+    setProgress({ stage: "Подготовка WIST Engine...", percent: 2 });
     try {
-      const res = await invoke<string>("launch_minecraft", { config });
+      const res = await invoke<string>("launch_minecraft", {
+        config,
+        serverAddress: serverToJoin || null,
+      });
+      setStatusIsError(false);
       setStatusMsg(res);
+      setGameRunning(true);
     } catch (err) {
+      setStatusIsError(true);
       setStatusMsg(String(err));
     } finally {
       setLaunching(false);
     }
+  };
+
+  const handleSaveQuickServer = async () => {
+    if (!config) return;
+    const clean = serverDraft.trim();
+    setLastServer(clean);
+    setEditingServer(false);
+    await updateConfig({ ...config, last_server: clean });
   };
 
   const handleAutoJava = async () => {
@@ -129,12 +263,12 @@ export default function App() {
     FABRIC_VERSIONS.find((v) => v.id === config?.selected_version) || FABRIC_VERSIONS[1];
 
   return (
-       <div className="window-shell">
+    <div className="window-shell">
       <div className="titlebar" data-tauri-drag-region>
         <div className="titlebar-brand" data-tauri-drag-region>
           <span className="brand-dot" />
           <span>WIST LAUNCHER</span>
-          <span className="version-pill">v0.2.0</span>
+          <span className="version-pill">v0.3.0</span>
         </div>
 
         <div className="window-controls">
@@ -170,6 +304,13 @@ export default function App() {
             >
               <Package size={18} />
               <span>Моды (Modrinth)</span>
+            </button>
+            <button
+              className={`nav-item ${tab === "modpacks" ? "active" : ""}`}
+              onClick={() => setTab("modpacks")}
+            >
+              <Layers size={18} />
+              <span>Сборки</span>
             </button>
             <button
               className={`nav-item ${tab === "cosmetics" ? "active" : ""}`}
@@ -221,42 +362,151 @@ export default function App() {
             <>
               <div className="glass-card hero-card">
                 <div>
-                  <span className="version-pill" style={{ display: "inline-block", marginBottom: 14 }}>
-                    WIST ENGINE • OPTIMIZED JVM
+                  <span className="version-pill" style={{ display: "inline-block", marginBottom: 10 }}>
+                    WIST ENGINE • ULTRA PERFORMANCE
                   </span>
-                  <h1 style={{ fontSize: 32, fontWeight: 800, letterSpacing: "-0.02em", marginBottom: 10 }}>
+                  <h1 style={{ fontSize: 28, fontWeight: 800, letterSpacing: "-0.02em", marginBottom: 6 }}>
                     Добро пожаловать в WIST
                   </h1>
-                  <p style={{ color: "rgba(255,255,255,0.7)", fontSize: 14, maxWidth: 540, lineHeight: 1.55 }}>
-                    Чистый и быстрый клиент Minecraft на базе загрузчика Fabric. Изолированные папки сборок,
-                    оптимизированный сборщик мусора G1GC для стабильного FPS и мгновенный старт.
+                  <p style={{ color: "rgba(255,255,255,0.72)", fontSize: 13, lineHeight: 1.5 }}>
+                    Ультра-быстрый клиент на движке Rust + Fabric. Мгновенный запуск из кэша и максимальный буст кадров.
                   </p>
                 </div>
 
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12 }}>
-                  <div className="glass-card" style={{ padding: 14, background: "rgba(0,0,0,0.28)" }}>
-                    <div style={{ fontSize: 11, color: "rgba(255,255,255,0.5)", marginBottom: 4 }}>
+                {/* 2 плашки с фиолетовым пейзажем Энда с шейдерами и описанием клиента */}
+                <div className="end-showcase-grid">
+                  <div className="end-banner-card end-banner-pvp">
+                    <svg className="end-islands-svg" viewBox="0 0 400 180" preserveAspectRatio="none">
+                      <circle cx="315" cy="38" r="24" fill="rgba(240, 171, 252, 0.35)" />
+                      <polygon points="0,150 95,118 185,142 140,180 0,180" fill="rgba(22, 12, 46, 0.9)" />
+                      <polygon points="210,132 310,104 400,126 400,180 235,180" fill="rgba(18, 9, 38, 0.92)" />
+                      <rect x="275" y="74" width="12" height="36" fill="rgba(12, 6, 26, 0.95)" />
+                      <rect x="330" y="62" width="14" height="48" fill="rgba(12, 6, 26, 0.95)" />
+                    </svg>
+                    <div style={{ position: "relative", zIndex: 2 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
+                        <Zap size={15} color="#e879f9" />
+                        <span style={{ fontSize: 11, fontWeight: 800, letterSpacing: "0.06em", color: "#f0abfc" }}>
+                          БУСТ В PVP И ПЛАВНОСТЬ
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 16, fontWeight: 800, marginBottom: 5 }}>
+                        Ультра-скорость и отзывчивость
+                      </div>
+                      <div style={{ fontSize: 12, color: "rgba(255,255,255,0.82)", lineHeight: 1.45 }}>
+                        Идеален для жёсткого PvP: высокий 1% Low FPS, минимальная задержка ввода и лёгкий движок без фоновой нагрузки.
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="end-banner-card end-banner-perf">
+                    <svg className="end-islands-svg" viewBox="0 0 400 180" preserveAspectRatio="none">
+                      <circle cx="95" cy="36" r="26" fill="rgba(192, 132, 252, 0.32)" />
+                      <polygon points="30,138 150,108 245,136 190,180 15,180" fill="rgba(20, 10, 42, 0.9)" />
+                      <polygon points="260,145 355,116 400,132 400,180 265,180" fill="rgba(15, 8, 32, 0.94)" />
+                      <rect x="115" y="68" width="13" height="44" fill="rgba(12, 6, 26, 0.95)" />
+                    </svg>
+                    <div style={{ position: "relative", zIndex: 2 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
+                        <ShieldCheck size={15} color="#c084fc" />
+                        <span style={{ fontSize: 11, fontWeight: 800, letterSpacing: "0.06em", color: "#d8b4fe" }}>
+                          ЛИДЕР ПРОИЗВОДИТЕЛЬНОСТИ
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 16, fontWeight: 800, marginBottom: 5 }}>
+                        Лучший на рынке по оптимизации
+                      </div>
+                      <div style={{ fontSize: 12, color: "rgba(255,255,255,0.82)", lineHeight: 1.45 }}>
+                        Автоподбор быстрой Java Azul Zulu, кэш запуска за 2 мс и настроенный сборщик мусора G1GC для стабильных кадров.
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Нижний ряд из 3 карточек (вместо Папки сборки — кнопка захода на последний сервер) */}
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1.25fr", gap: 12 }}>
+                  <div className="glass-card" style={{ padding: 13, background: "rgba(0,0,0,0.3)" }}>
+                    <div style={{ fontSize: 11, color: "rgba(255,255,255,0.5)", marginBottom: 3 }}>
                       АКТИВНЫЙ ПРОФИЛЬ
                     </div>
                     <div style={{ fontSize: 15, fontWeight: 700 }}>{config.active_username}</div>
                   </div>
-                  <div className="glass-card" style={{ padding: 14, background: "rgba(0,0,0,0.28)" }}>
-                    <div style={{ fontSize: 11, color: "rgba(255,255,255,0.5)", marginBottom: 4 }}>
+
+                  <div className="glass-card" style={{ padding: 13, background: "rgba(0,0,0,0.3)" }}>
+                    <div style={{ fontSize: 11, color: "rgba(255,255,255,0.5)", marginBottom: 3 }}>
                       ВЫДЕЛЕНО ПАМЯТИ
                     </div>
                     <div style={{ fontSize: 15, fontWeight: 700 }}>{config.ram_mb} МБ RAM</div>
                   </div>
-                  <div className="glass-card" style={{ padding: 14, background: "rgba(0,0,0,0.28)" }}>
-                    <div style={{ fontSize: 11, color: "rgba(255,255,255,0.5)", marginBottom: 4 }}>
-                      ПАПКА СБОРКИ
+
+                  {editingServer ? (
+                    <div
+                      className="glass-card"
+                      style={{ padding: "8px 10px", background: "rgba(0,0,0,0.45)", display: "flex", gap: 6, alignItems: "center" }}
+                    >
+                      <input
+                        className="input-glass"
+                        style={{ height: 34, fontSize: 12, userSelect: "text" }}
+                        placeholder="IP (напр. mc.funtime.su)"
+                        value={serverDraft}
+                        onChange={(e) => setServerDraft(e.target.value)}
+                        onKeyDown={(e) => e.key === "Enter" && handleSaveQuickServer()}
+                      />
+                      <button
+                        className="btn-secondary"
+                        style={{ height: 34, padding: "0 10px" }}
+                        onClick={handleSaveQuickServer}
+                      >
+                        OK
+                      </button>
                     </div>
-                    <div style={{ fontSize: 15, fontWeight: 700 }}>instances/{config.selected_version}</div>
-                  </div>
+                  ) : (
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        className="quick-server-btn"
+                        disabled={launching || gameRunning}
+                        onClick={() => {
+                          if (lastServer) {
+                            handleLaunch(lastServer);
+                          } else {
+                            setEditingServer(true);
+                          }
+                        }}
+                        title={lastServer ? `Войти сразу на ${lastServer}` : "Указать IP сервера"}
+                      >
+                        <div style={{ overflow: "hidden" }}>
+                          <div style={{ fontSize: 10, fontWeight: 800, color: "#d8b4fe", letterSpacing: "0.05em" }}>
+                            ПОСЛЕДНИЙ СЕРВЕР
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 13,
+                              fontWeight: 700,
+                              whiteSpace: "nowrap",
+                              textOverflow: "ellipsis",
+                              overflow: "hidden",
+                            }}
+                          >
+                            {lastServer || "Нажми, чтобы указать IP"}
+                          </div>
+                        </div>
+                        <Globe size={18} color="#c084fc" style={{ flexShrink: 0 }} />
+                      </button>
+                      <button
+                        className="btn-secondary"
+                        style={{ height: "100%", padding: "0 10px", borderRadius: 14 }}
+                        onClick={() => setEditingServer(true)}
+                        title="Изменить IP сервера"
+                      >
+                        IP
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
 
               {(progress || statusMsg) && (
-                <div className="glass-card" style={{ padding: "14px 18px" }}>
+                <div className="glass-card" style={{ padding: "12px 16px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
                     <span style={{ color: "#e9d5ff", fontWeight: 600 }}>
                       {progress ? progress.stage : statusMsg}
@@ -271,7 +521,16 @@ export default function App() {
                     </div>
                   )}
                   {progress && statusMsg && (
-                    <div style={{ fontSize: 12, color: "#fca5a5", marginTop: 8 }}>{statusMsg}</div>
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: statusIsError ? "#fca5a5" : "#6ee7b7",
+                        marginTop: 6,
+                        fontWeight: 600,
+                      }}
+                    >
+                      {statusMsg}
+                    </div>
                   )}
                 </div>
               )}
@@ -320,9 +579,15 @@ export default function App() {
                   </button>
                 </div>
 
-                <button className="play-btn" onClick={handleLaunch} disabled={launching}>
+                <button
+                  className={`play-btn ${gameRunning ? "running" : ""}`}
+                  onClick={() => handleLaunch()}
+                  disabled={launching || gameRunning}
+                >
                   <Play size={18} fill="#ffffff" />
-                  <span>{launching ? "ЗАПУСК ИГРЫ..." : "ИГРАТЬ"}</span>
+                  <span>
+                    {gameRunning ? "ЗАПУЩЕНО" : launching ? "ЗАПУСК ИГРЫ..." : "ИГРАТЬ"}
+                  </span>
                 </button>
               </div>
             </>
@@ -352,7 +617,9 @@ export default function App() {
                 </button>
               </div>
 
-              {statusMsg && <div style={{ fontSize: 12, color: "#fca5a5" }}>{statusMsg}</div>}
+              {statusMsg && statusIsError && (
+                <div style={{ fontSize: 12, color: "#fca5a5" }}>{statusMsg}</div>
+              )}
 
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 {config.accounts.map((acc) => {
@@ -412,14 +679,165 @@ export default function App() {
             </div>
           )}
 
+          {tab === "mods" && config && (
+            <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14, flex: 1 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                <div>
+                  <h2 style={{ fontSize: 20, fontWeight: 800 }}>Каталог модов Modrinth</h2>
+                  <p style={{ fontSize: 12, color: "rgba(255,255,255,0.65)" }}>
+                    Автофильтр строго под Fabric {config.selected_version} • Папка instances/{config.selected_version}/mods
+                  </p>
+                </div>
+                <button
+                  className="btn-secondary"
+                  disabled={installingId !== null}
+                  onClick={() => handleInstallMod("P7dR8mSH", "Fabric API")}
+                >
+                  <Download size={15} />
+                  <span>{installingId === "P7dR8mSH" ? "Установка..." : "Установить Fabric API"}</span>
+                </button>
+              </div>
+
+              <div style={{ display: "flex", gap: 10 }}>
+                <input
+                  className="input-glass"
+                  style={{ userSelect: "text" }}
+                  placeholder="Поиск модов (Sodium, Lithium, ImmediatelyFast, AppleSkin...)"
+                  value={modQuery}
+                  onChange={(e) => setModQuery(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && handleSearchMods()}
+                />
+                <button className="btn-secondary" onClick={() => handleSearchMods()} disabled={searchingMods}>
+                  <Search size={15} />
+                  <span>{searchingMods ? "Поиск..." : "Найти"}</span>
+                </button>
+              </div>
+
+              {modMsg && (
+                <div style={{ fontSize: 12, color: "#d8b4fe", fontWeight: 600 }}>{modMsg}</div>
+              )}
+
+              <div style={{ display: "grid", gridTemplateColumns: "1.35fr 0.85fr", gap: 14, flex: 1, overflow: "hidden" }}>
+                <div style={{ overflowY: "auto", display: "flex", flexDirection: "column", gap: 8, paddingRight: 4 }}>
+                  {modResults.map((hit) => (
+                    <div
+                      key={hit.project_id}
+                      className="glass-card"
+                      style={{
+                        padding: 12,
+                        background: "rgba(0,0,0,0.28)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ overflow: "hidden" }}>
+                        <div style={{ fontWeight: 700, fontSize: 14 }}>{hit.title}</div>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "rgba(255,255,255,0.6)",
+                            whiteSpace: "nowrap",
+                            textOverflow: "ellipsis",
+                            overflow: "hidden",
+                          }}
+                        >
+                          {hit.description}
+                        </div>
+                      </div>
+                      <button
+                        className="btn-secondary"
+                        style={{ height: 34, padding: "0 12px" }}
+                        disabled={installingId !== null}
+                        onClick={() => handleInstallMod(hit.project_id, hit.title)}
+                      >
+                        <Download size={14} />
+                        <span>{installingId === hit.project_id ? "..." : "Скачать"}</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                <div
+                  className="glass-card"
+                  style={{ padding: 12, background: "rgba(0,0,0,0.28)", display: "flex", flexDirection: "column", gap: 8, overflowY: "auto" }}
+                >
+                  <div style={{ fontSize: 12, fontWeight: 800, color: "#d8b4fe" }}>
+                    УСТАНОВЛЕНО ({installedMods.length})
+                  </div>
+                  {installedMods.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "rgba(255,255,255,0.45)" }}>
+                      В папке mods для {config.selected_version} пока пусто.
+                    </div>
+                  ) : (
+                    installedMods.map((fname) => (
+                      <div
+                        key={fname}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          padding: "8px 10px",
+                          borderRadius: 10,
+                          background: "rgba(255,255,255,0.04)",
+                          fontSize: 12,
+                          gap: 8,
+                        }}
+                      >
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {fname}
+                        </span>
+                        <button
+                          className="win-btn close"
+                          style={{ width: 24, height: 24, flexShrink: 0 }}
+                          onClick={() => handleDeleteMod(fname)}
+                          title="Удалить мод"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === "modpacks" && (
+            <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <span className="version-pill" style={{ width: "fit-content" }}>
+                СКОРО В v0.4.0
+              </span>
+              <h2 style={{ fontSize: 22, fontWeight: 800 }}>Авторские сборки WIST на буст FPS</h2>
+              <p style={{ fontSize: 14, color: "rgba(255,255,255,0.75)", lineHeight: 1.6, maxWidth: 620 }}>
+                Скоро в v0.4.0 добавлю готовые сборки от себя на каждую версию (1.16.5, 1.21.4, 1.21.11 и 26.3)
+                на максимальный буст FPS и плавность в PvP — установка будет работать в 1 клик.
+              </p>
+            </div>
+          )}
+
+          {tab === "cosmetics" && (
+            <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <span className="version-pill" style={{ width: "fit-content" }}>
+                СКОРО В v0.4.0 / v0.5.0
+              </span>
+              <h2 style={{ fontSize: 22, fontWeight: 800 }}>WIST 3D-Косметика</h2>
+              <p style={{ fontSize: 14, color: "rgba(255,255,255,0.75)", lineHeight: 1.6, maxWidth: 620 }}>
+                3D-крылья, ауры и королевское гало появятся в следующих обновлениях v0.4.0 / v0.5.0 вместе с
+                внутренним ядром клиента.
+              </p>
+            </div>
+          )}
+
           {tab === "settings" && config && (
-            <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+            <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 18 }}>
               <div>
                 <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 4 }}>
-                  Настройки производительности и Java
+                  Настройки ультра-производительности и Java
                 </h2>
                 <p style={{ fontSize: 13, color: "rgba(255,255,255,0.65)" }}>
-                  Для 1.16.5 требуется Java 8 или 17, для 1.21.4 / 1.21.11 / 26.3 — Java 21 или новее.
+                  Лаунчер автоматически подбирает быструю Java Azul Zulu (17 для 1.16.5, 21 для 1.21.x, 25 для 26.3).
                 </p>
               </div>
 
@@ -454,9 +872,37 @@ export default function App() {
                 </div>
               </div>
 
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                <label
+                  className="glass-card"
+                  style={{ padding: 12, background: "rgba(0,0,0,0.28)", display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={config.auto_java}
+                    onChange={(e) => updateConfig({ ...config, auto_java: e.target.checked })}
+                    style={{ accentColor: "#9333ea", width: 16, height: 16 }}
+                  />
+                  <span style={{ fontSize: 13, fontWeight: 600 }}>Автозагрузка быстрой Azul Zulu Java</span>
+                </label>
+
+                <label
+                  className="glass-card"
+                  style={{ padding: 12, background: "rgba(0,0,0,0.28)", display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={config.high_priority}
+                    onChange={(e) => updateConfig({ ...config, high_priority: e.target.checked })}
+                    style={{ accentColor: "#9333ea", width: 16, height: 16 }}
+                  />
+                  <span style={{ fontSize: 13, fontWeight: 600 }}>Высокий приоритет процесса (CPU Boost)</span>
+                </label>
+              </div>
+
               <div>
                 <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 8 }}>
-                  Путь к исполняемому файлу javaw.exe
+                  Ручной путь к javaw.exe (если выключена автозагрузка Zulu)
                 </div>
                 <div style={{ display: "flex", gap: 10 }}>
                   <input
@@ -472,24 +918,6 @@ export default function App() {
                   </button>
                 </div>
               </div>
-            </div>
-          )}
-
-          {tab === "mods" && (
-            <div className="glass-card">
-              <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 6 }}>Каталог модов Modrinth</h2>
-              <p style={{ fontSize: 13, color: "rgba(255,255,255,0.65)" }}>
-                Ядро и запуск уже готовы — следующим шагом подключим сюда поиск и установку модов с Modrinth в 1 клик!
-              </p>
-            </div>
-          )}
-
-          {tab === "cosmetics" && (
-            <div className="glass-card">
-              <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 6 }}>WIST Косметика</h2>
-              <p style={{ fontSize: 13, color: "rgba(255,255,255,0.65)" }}>
-                Крылья, ауры и королевское гало подключим сразу после проверки запуска игры.
-              </p>
             </div>
           )}
         </main>

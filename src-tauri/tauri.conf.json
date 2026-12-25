@@ -1,6 +1,6 @@
 {
   "productName": "WIST Launcher",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "identifier": "com.wist.launcher",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -18,6 +18,7 @@
         "minHeight": 650,
         "decorations": false,
         "transparent": true,
+        "shadow": false,
         "resizable": true,
         "center": true
       }
@@ -29,7 +30,7 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "shortDescription": "WIST Minecraft Launcher",
+    "shortDescription": "WIST Ultra-Optimized Minecraft Launcher",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
