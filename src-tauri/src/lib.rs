@@ -317,7 +317,7 @@ fn clear_version_cache(game_version: String) -> Result<(), String> {
 #[tauri::command]
 async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec<ModrinthHit>, String> {
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.3")
+        .user_agent("WIST-Launcher/0.3.4")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -362,7 +362,7 @@ async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec
 #[tauri::command]
 async fn install_modrinth_mod(project_id: String, game_version: String) -> Result<String, String> {
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.3")
+        .user_agent("WIST-Launcher/0.3.4")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -547,7 +547,7 @@ async fn launch_minecraft(
     };
 
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.3")
+        .user_agent("WIST-Launcher/0.3.4")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -603,16 +603,10 @@ async fn launch_minecraft(
         format!("-Xmx{}M", config.ram_mb),
         format!("-Xms{}M", (config.ram_mb / 2).max(512)),
         "-XX:+UseG1GC".to_string(),
-        "-XX:+ParallelRefProcEnabled".to_string(),
         "-XX:MaxGCPauseMillis=40".to_string(),
-        "-XX:+DisableExplicitGC".to_string(),
-        "-XX:G1NewSizePercent=20".to_string(),
-        "-XX:G1ReservePercent=20".to_string(),
-        "-XX:G1HeapRegionSize=32M".to_string(),
-        "-Dfml.ignoreInvalidMinecraftCertificates=true".to_string(),
         format!("-Djava.library.path={}", natives_dir.to_string_lossy()),
         "-Dminecraft.launcher.brand=WIST-Launcher".to_string(),
-        "-Dminecraft.launcher.version=0.3.3".to_string(),
+        "-Dminecraft.launcher.version=0.3.4".to_string(),
     ];
 
     for extra in &profile_cache.extra_jvm_args {
