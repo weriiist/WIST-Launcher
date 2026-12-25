@@ -62,7 +62,7 @@ struct LaunchProfileCache {
     extra_jvm_args: Vec<String>,
 }
 
-const CURRENT_CACHE_REV: u8 = 4;
+const CURRENT_CACHE_REV: u8 = 5;
 
 #[derive(Serialize, Clone)]
 struct ProgressPayload {
@@ -120,7 +120,10 @@ fn find_javaw_recursive(dir: &Path) -> Option<PathBuf> {
         for entry in entries.flatten() {
             let p = entry.path();
             if p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some("javaw.exe") {
-                return Some(p);
+                let path_lower = p.to_string_lossy().to_lowercase();
+                if !path_lower.contains("crac") {
+                    return Some(p);
+                }
             } else if p.is_dir() {
                 if let Some(found) = find_javaw_recursive(&p) {
                     return Some(found);
@@ -149,6 +152,15 @@ async fn ensure_zulu_java(
     let major = required_java_major(game_version);
     let runtime_dir = get_base_dir().join("runtime").join(format!("zulu-{}", major));
 
+    // Удаляем ошибочную CRaC-сборку, если она была скачана ранее
+    if let Ok(entries) = fs::read_dir(&runtime_dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().to_lowercase().contains("crac") {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
     if let Some(existing) = find_javaw_recursive(&runtime_dir) {
         return Ok(existing.to_string_lossy().to_string());
     }
@@ -161,7 +173,7 @@ async fn ensure_zulu_java(
 
     let azul_host = ["api", "azul", "com"].join(".");
     let api_url = format!(
-        "https://{}/metadata/v1/zulu/packages/?java_version={}&os=windows&arch=x86&hw_bitness=64&ext=zip&bundle_type=jre&javafx_bundled=false&release_status=ga&availability_types=CA&page_size=1",
+        "https://{}/metadata/v1/zulu/packages/?java_version={}&os=windows&arch=x86&hw_bitness=64&ext=zip&bundle_type=jre&javafx_bundled=false&crac_supported=false&release_status=ga&availability_types=CA&page_size=5",
         azul_host, major
     );
 
@@ -176,9 +188,16 @@ async fn ensure_zulu_java(
 
     let download_url = pkgs
         .as_array()
-        .and_then(|arr| arr.first())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|item| {
+                    let name = item["name"].as_str().unwrap_or("").to_lowercase();
+                    !name.contains("crac") && name.contains("win_x64")
+                })
+                .or_else(|| arr.first())
+        })
         .and_then(|item| item["download_url"].as_str())
-        .ok_or_else(|| format!("Не найдена сборка Azul Zulu {}", major))?;
+        .ok_or_else(|| format!("Не найдена стабильная сборка Azul Zulu {}", major))?;
 
     let resp = client
         .get(download_url)
@@ -317,7 +336,7 @@ fn clear_version_cache(game_version: String) -> Result<(), String> {
 #[tauri::command]
 async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec<ModrinthHit>, String> {
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.4")
+        .user_agent("WIST-Launcher/0.3.5")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -362,7 +381,7 @@ async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec
 #[tauri::command]
 async fn install_modrinth_mod(project_id: String, game_version: String) -> Result<String, String> {
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.4")
+        .user_agent("WIST-Launcher/0.3.5")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -510,8 +529,8 @@ fn is_windows_x64_artifact(path_str: &str) -> bool {
 }
 
 fn escape_argfile_token(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{}\"", escaped)
+    let forward = s.replace('\\', "/").replace('"', "\\\"");
+    format!("\"{}\"", forward)
 }
 
 #[tauri::command]
@@ -547,7 +566,7 @@ async fn launch_minecraft(
     };
 
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.4")
+        .user_agent("WIST-Launcher/0.3.5")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -606,7 +625,7 @@ async fn launch_minecraft(
         "-XX:MaxGCPauseMillis=40".to_string(),
         format!("-Djava.library.path={}", natives_dir.to_string_lossy()),
         "-Dminecraft.launcher.brand=WIST-Launcher".to_string(),
-        "-Dminecraft.launcher.version=0.3.4".to_string(),
+        "-Dminecraft.launcher.version=0.3.5".to_string(),
     ];
 
     for extra in &profile_cache.extra_jvm_args {
