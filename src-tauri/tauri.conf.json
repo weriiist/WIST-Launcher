@@ -24,7 +24,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://tauri.localhost; img-src 'self' data: https://cdn.modrinth.com https://cdn-raw.modrinth.com; style-src 'self' 'unsafe-inline'; script-src 'self'"
     }
   },
   "bundle": {

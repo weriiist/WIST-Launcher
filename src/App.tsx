@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -116,6 +116,8 @@ export default function App() {
   const [installingPackId, setInstallingPackId] = useState<string | null>(null);
   const [packStatus, setPackStatus] = useState<string>("");
 
+  const saveTimer = useRef<number | null>(null);
+
   useEffect(() => {
     invoke<LauncherConfig>("load_config")
       .then((cfg) => {
@@ -168,6 +170,14 @@ export default function App() {
     await invoke("save_config", { config: next });
   };
 
+  const updateConfigDebounced = (next: LauncherConfig) => {
+    setConfig(next);
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => {
+      invoke("save_config", { config: next });
+    }, 300);
+  };
+
   const refreshInstalledMods = async (ver: string) => {
     const list = await invoke<string[]>("list_installed_mods", { gameVersion: ver });
     setInstalledMods(list);
@@ -176,6 +186,18 @@ export default function App() {
   const handleOpenModsFolder = async () => {
     if (!config) return;
     await invoke("open_mods_folder", { gameVersion: config.selected_version });
+  };
+
+  const handleOpenInstanceFolder = async () => {
+    if (!config) return;
+    await invoke("open_instance_folder", { gameVersion: config.selected_version });
+  };
+
+  const handleClearCache = async () => {
+    if (!config) return;
+    await invoke("clear_version_cache", { gameVersion: config.selected_version });
+    setStatusIsError(false);
+    setStatusMsg("Кэш запуска сброшен");
   };
 
   const handleSearchMods = async (q = modQuery, ver = config?.selected_version || "1.21.4") => {
@@ -744,8 +766,7 @@ export default function App() {
               </div>
             </div>
           )}
-
-          {tab === "mods" && config && (
+                    {tab === "mods" && config && (
             <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14, flex: 1 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
                 <div>
@@ -758,6 +779,10 @@ export default function App() {
                   <button className="btn-secondary" onClick={handleOpenModsFolder}>
                     <FolderOpen size={15} />
                     <span>Папка модов</span>
+                  </button>
+                  <button className="btn-secondary" onClick={handleOpenInstanceFolder}>
+                    <FolderOpen size={15} />
+                    <span>Папка игры</span>
                   </button>
                   <button
                     className="btn-secondary"
@@ -1007,7 +1032,7 @@ export default function App() {
                   max={16384}
                   step={512}
                   value={config.ram_mb}
-                  onChange={(e) => updateConfig({ ...config, ram_mb: Number(e.target.value) })}
+                  onChange={(e) => updateConfigDebounced({ ...config, ram_mb: Number(e.target.value) })}
                   style={{ width: "100%", accentColor: "#9333ea", cursor: "pointer" }}
                 />
                 <div
@@ -1067,6 +1092,30 @@ export default function App() {
                   />
                   <span style={{ fontSize: 13, fontWeight: 600 }}>Высокий приоритет процесса (CPU Boost)</span>
                 </label>
+
+                <label
+                  className="glass-card"
+                  style={{
+                    padding: 14,
+                    borderRadius: 16,
+                    background: "rgba(0,0,0,0.28)",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    cursor: "pointer",
+                    gridColumn: "1 / -1",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={config.close_on_launch}
+                    onChange={(e) => updateConfig({ ...config, close_on_launch: e.target.checked })}
+                    style={{ accentColor: "#9333ea", width: 16, height: 16 }}
+                  />
+                  <span style={{ fontSize: 13, fontWeight: 600 }}>
+                    Закрывать лаунчер после запуска игры (экономия ОЗУ)
+                  </span>
+                </label>
               </div>
 
               <div>
@@ -1086,6 +1135,24 @@ export default function App() {
                     <span>Автопоиск</span>
                   </button>
                 </div>
+              </div>
+
+              <div style={{ display: "flex", gap: 10 }}>
+                <button className="btn-secondary" onClick={handleClearCache}>
+                  <RefreshCw size={15} />
+                  <span>Сбросить кэш запуска</span>
+                </button>
+                {statusMsg && (
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: statusIsError ? "#fca5a5" : "#6ee7b7",
+                      alignSelf: "center",
+                    }}
+                  >
+                    {statusMsg}
+                  </div>
+                )}
               </div>
             </div>
           )}

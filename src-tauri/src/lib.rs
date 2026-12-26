@@ -2,6 +2,7 @@ use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha1::Sha1;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Cursor, Read};
@@ -71,7 +72,7 @@ fn start_discord_worker() {
                 }
 
                 if let Some(ref mut c) = client {
-                    let sig = format!("{}|{}|{}", st.details, st.state, st.start_ts);
+                    let sig = format!("{}|{}", st.details, st.state);
                     if sig != last_sent {
                         let payload = activity::Activity::new()
                             .details(&st.details)
@@ -137,14 +138,18 @@ pub struct ModrinthHit {
 struct LaunchProfileCache {
     #[serde(default)]
     cache_rev: u8,
+    #[serde(default)]
+    game_version: String,
     main_class: String,
     asset_index_id: String,
     classpath: Vec<String>,
     #[serde(default)]
     extra_jvm_args: Vec<String>,
+    #[serde(default)]
+    classpath_sig: String,
 }
 
-const CURRENT_CACHE_REV: u8 = 5;
+const CURRENT_CACHE_REV: u8 = 6;
 
 #[derive(Serialize, Clone)]
 struct ProgressPayload {
@@ -176,6 +181,12 @@ pub fn generate_offline_uuid(username: &str) -> String {
 }
 
 fn detect_java_internal() -> String {
+    if let Ok(java_home) = std::env::var("JAVA_HOME") {
+        let javaw = Path::new(&java_home).join("bin").join("javaw.exe");
+        if javaw.exists() {
+            return javaw.to_string_lossy().to_string();
+        }
+    }
     let candidates = [
         r"C:\Program Files\Zulu",
         r"C:\Program Files\Eclipse Adoptium",
@@ -233,6 +244,7 @@ async fn ensure_zulu_java(
 ) -> Result<String, String> {
     let major = required_java_major(game_version);
     let runtime_dir = get_base_dir().join("runtime").join(format!("zulu-{}", major));
+    let version_marker = runtime_dir.join(".version");
 
     if let Ok(entries) = fs::read_dir(&runtime_dir) {
         for entry in entries.flatten() {
@@ -242,14 +254,21 @@ async fn ensure_zulu_java(
         }
     }
 
-    if let Some(existing) = find_javaw_recursive(&runtime_dir) {
-        return Ok(existing.to_string_lossy().to_string());
+    let marker_ok = fs::read_to_string(&version_marker)
+        .map(|s| s.trim() == major.to_string())
+        .unwrap_or(false);
+
+    if marker_ok {
+        if let Some(existing) = find_javaw_recursive(&runtime_dir) {
+            return Ok(existing.to_string_lossy().to_string());
+        }
     }
 
     emit(
         &format!("Автозагрузка быстрой Java Azul Zulu {}...", major),
         3,
     );
+    let _ = fs::remove_dir_all(&runtime_dir);
     fs::create_dir_all(&runtime_dir).map_err(|e| e.to_string())?;
 
     let azul_host = ["api", "azul", "com"].join(".");
@@ -312,37 +331,70 @@ async fn ensure_zulu_java(
         }
     }
 
-    find_javaw_recursive(&runtime_dir)
+    let found = find_javaw_recursive(&runtime_dir)
         .map(|p| p.to_string_lossy().to_string())
-        .ok_or_else(|| "javaw.exe не найден после распаковки Azul Zulu".to_string())
+        .ok_or_else(|| "javaw.exe не найден после распаковки Azul Zulu".to_string())?;
+    let _ = fs::write(&version_marker, major.to_string());
+    Ok(found)
 }
 
 #[tauri::command]
 fn load_config() -> LauncherConfig {
     let cfg_path = get_base_dir().join("config.json");
-    if let Ok(data) = fs::read_to_string(&cfg_path) {
-        if let Ok(mut cfg) = serde_json::from_str::<LauncherConfig>(&data) {
-            cfg.auto_java = true;
-            cfg.high_priority = true;
-            return cfg;
+    let cfg = if let Ok(data) = fs::read_to_string(&cfg_path) {
+        serde_json::from_str::<LauncherConfig>(&data).unwrap_or_else(|_| {
+            let default_user = "WIST_Player".to_string();
+            LauncherConfig {
+                accounts: vec![Account {
+                    username: default_user.clone(),
+                    uuid: generate_offline_uuid(&default_user),
+                }],
+                active_username: default_user,
+                selected_version: "1.21.4".to_string(),
+                ram_mb: 4096,
+                java_path: detect_java_internal(),
+                auto_java: true,
+                high_priority: true,
+                close_on_launch: false,
+                last_server: String::new(),
+            }
+        })
+    } else {
+        let default_user = "WIST_Player".to_string();
+        LauncherConfig {
+            accounts: vec![Account {
+                username: default_user.clone(),
+                uuid: generate_offline_uuid(&default_user),
+            }],
+            active_username: default_user,
+            selected_version: "1.21.4".to_string(),
+            ram_mb: 4096,
+            java_path: detect_java_internal(),
+            auto_java: true,
+            high_priority: true,
+            close_on_launch: false,
+            last_server: String::new(),
         }
-    }
-    let default_user = "WIST_Player".to_string();
-    let cfg = LauncherConfig {
-        accounts: vec![Account {
-            username: default_user.clone(),
-            uuid: generate_offline_uuid(&default_user),
-        }],
-        active_username: default_user,
-        selected_version: "1.21.4".to_string(),
-        ram_mb: 4096,
-        java_path: detect_java_internal(),
-        auto_java: true,
-        high_priority: true,
-        close_on_launch: false,
-        last_server: String::new(),
     };
     let _ = save_config(cfg.clone());
+
+    let cfg_clone = cfg.clone();
+    std::thread::spawn(move || {
+        if cfg_clone.auto_java {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                rt.block_on(async {
+                    let client = reqwest::Client::builder()
+                        .user_agent("WIST-Launcher/0.4.0")
+                        .build()
+                        .ok();
+                    if let Some(cli) = client {
+                        let _ = ensure_zulu_java(&cli, &cfg_clone.selected_version, &|_, _| {}).await;
+                    }
+                });
+            }
+        }
+    });
+
     cfg
 }
 
@@ -373,6 +425,20 @@ fn open_mods_folder(game_version: String) -> Result<(), String> {
         .join("instances")
         .join(&game_version)
         .join("mods");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_instance_folder(game_version: String) -> Result<(), String> {
+    let dir = get_base_dir().join("instances").join(&game_version);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "windows")]
     {
@@ -538,7 +604,18 @@ async fn install_modrinth_mod(project_id: String, game_version: String) -> Resul
         .await
         .map_err(|e| format!("Ошибка скачивания {}: {}", filename, e))?;
 
+    if !resp.status().is_success() {
+        return Err(format!(
+            "HTTP {} при скачивании {}",
+            resp.status(),
+            filename
+        ));
+    }
+
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() < 64 {
+        return Err(format!("Файл {} слишком мал, вероятно ошибка", filename));
+    }
     fs::write(&target_path, &bytes).map_err(|e| e.to_string())?;
 
     Ok(filename)
@@ -566,6 +643,13 @@ fn list_installed_mods(game_version: String) -> Vec<String> {
 
 #[tauri::command]
 fn delete_installed_mod(game_version: String, filename: String) -> Result<(), String> {
+    if filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || !filename.ends_with(".jar")
+    {
+        return Err("Недопустимое имя файла".to_string());
+    }
     let target = get_base_dir()
         .join("instances")
         .join(&game_version)
@@ -577,9 +661,26 @@ fn delete_installed_mod(game_version: String, filename: String) -> Result<(), St
     Ok(())
 }
 
-async fn download_if_missing(client: &reqwest::Client, url: &str, path: &Path) -> Result<(), String> {
+async fn download_if_missing_sha1(
+    client: &reqwest::Client,
+    url: &str,
+    path: &Path,
+    expected_sha1: Option<&str>,
+) -> Result<(), String> {
     if path.exists() {
-        return Ok(());
+        if let Some(exp) = expected_sha1 {
+            if let Ok(bytes) = fs::read(path) {
+                let mut hasher = Sha1::new();
+                hasher.update(&bytes);
+                let got = format!("{:x}", hasher.finalize());
+                if got.eq_ignore_ascii_case(exp) {
+                    return Ok(());
+                }
+            }
+            let _ = fs::remove_file(path);
+        } else {
+            return Ok(());
+        }
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -604,28 +705,90 @@ fn maven_to_path(coords: &str) -> Option<String> {
     let group = parts[0].replace('.', "/");
     let artifact = parts[1];
     let version = parts[2];
-    let classifier = if parts.len() >= 4 {
-        format!("-{}", parts[3])
+    let (classifier, ext) = if let Some(c) = parts.get(3) {
+        if let Some((cl, ex)) = c.split_once('@') {
+            (format!("-{}", cl), ex.to_string())
+        } else {
+            (format!("-{}", c), "jar".to_string())
+        }
     } else {
-        String::new()
+        (String::new(), "jar".to_string())
     };
     Some(format!(
-        "{}/{}/{}/{}-{}{}.jar",
-        group, artifact, version, artifact, version, classifier
+        "{}/{}/{}/{}-{}{}.{}",
+        group, artifact, version, artifact, version, classifier, ext
     ))
 }
 
 fn is_windows_x64_artifact(path_str: &str) -> bool {
     let lower = path_str.to_lowercase();
-    if lower.contains("arm64") || lower.contains("aarch64") || lower.contains("x86.jar") {
+    if lower.contains("arm64") || lower.contains("aarch64") {
         return false;
     }
     if lower.contains("natives-linux") || lower.contains("natives-macos") || lower.contains("natives-osx") {
         return false;
     }
+    if lower.contains("natives-windows-x86") && !lower.contains("x86_64") {
+        return false;
+    }
     true
 }
 
+fn classpath_signature(paths: &[String]) -> String {
+    let mut hasher = Md5::new();
+    for p in paths {
+        hasher.update(p.as_bytes());
+        if let Ok(meta) = fs::metadata(p) {
+            if let Ok(modified) = meta.modified() {
+                if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
+                    hasher.update(dur.as_secs().to_le_bytes());
+                }
+            }
+            hasher.update(meta.len().to_le_bytes());
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn is_valid_server(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ':' || c == '-' || c == '_')
+}
+
+async fn fetch_json_cached(
+    client: &reqwest::Client,
+    url: &str,
+    cache_path: &Path,
+    ttl_secs: u64,
+) -> Result<Value, String> {
+    let fresh = fs::metadata(cache_path)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().unwrap_or_default().as_secs() < ttl_secs)
+        .unwrap_or(false);
+    if fresh {
+        if let Ok(data) = fs::read_to_string(cache_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&data) {
+                return Ok(v);
+            }
+        }
+    }
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка сети {}: {}", url, e))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} при загрузке {}", resp.status(), url));
+    }
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(s) = serde_json::to_string(&v) {
+        let _ = fs::write(cache_path, s);
+    }
+    Ok(v)
+}
 #[tauri::command]
 async fn launch_minecraft(
     app: AppHandle,
@@ -641,6 +804,8 @@ async fn launch_minecraft(
     let natives_dir = versions_dir.join("natives");
     let core_dir = base_dir.join("core");
     let cache_file = versions_dir.join("launch_cache.json");
+    let logs_dir = instance_dir.join("logs");
+    let meta_cache_dir = base_dir.join("cache");
 
     fs::create_dir_all(&libs_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(assets_dir.join("indexes")).map_err(|e| e.to_string())?;
@@ -650,8 +815,17 @@ async fn launch_minecraft(
     fs::create_dir_all(instance_dir.join("resourcepacks")).map_err(|e| e.to_string())?;
     fs::create_dir_all(&natives_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&core_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&meta_cache_dir).map_err(|e| e.to_string())?;
 
+    let emit_lock = Arc::new(Mutex::new(std::time::Instant::now()));
     let emit = |stage: &str, percent: u8| {
+        let mut last = emit_lock.lock().unwrap();
+        if percent < 100 && last.elapsed() < Duration::from_millis(120) {
+            return;
+        }
+        *last = std::time::Instant::now();
+        drop(last);
         let _ = app.emit(
             "launch-progress",
             ProgressPayload {
@@ -666,26 +840,31 @@ async fn launch_minecraft(
         .build()
         .map_err(|e| e.to_string())?;
 
+    let mut cached_ok: Option<LaunchProfileCache> = None;
+    if let Ok(cached_str) = fs::read_to_string(&cache_file) {
+        if let Ok(parsed) = serde_json::from_str::<LaunchProfileCache>(&cached_str) {
+            let sig = classpath_signature(&parsed.classpath);
+            if parsed.cache_rev == CURRENT_CACHE_REV
+                && parsed.game_version == game_version
+                && parsed.classpath_sig == sig
+                && parsed.classpath.iter().all(|p| Path::new(p).exists())
+            {
+                cached_ok = Some(parsed);
+            }
+        }
+    }
+
     let java_bin = if config.auto_java || config.java_path.trim().is_empty() {
         ensure_zulu_java(&client, &game_version, &emit).await?
     } else {
         config.java_path.clone()
     };
 
-    let mut cached_ok: Option<LaunchProfileCache> = None;
-    if let Ok(cached_str) = fs::read_to_string(&cache_file) {
-        if let Ok(parsed) = serde_json::from_str::<LaunchProfileCache>(&cached_str) {
-            if parsed.cache_rev == CURRENT_CACHE_REV
-                && parsed.classpath.iter().all(|p| Path::new(p).exists())
-            {
-                emit("Мгновенный старт из кэша WIST...", 95);
-                cached_ok = Some(parsed);
-            }
-        }
-    }
-
     let profile_cache = match cached_ok {
-        Some(c) => c,
+        Some(c) => {
+            emit("Мгновенный старт из кэша WIST...", 95);
+            c
+        }
         None => {
             build_and_cache_profile(
                 &client,
@@ -695,6 +874,7 @@ async fn launch_minecraft(
                 &natives_dir,
                 &assets_dir,
                 &cache_file,
+                &meta_cache_dir,
                 &emit,
             )
             .await?
@@ -718,11 +898,30 @@ async fn launch_minecraft(
     cmd.current_dir(&instance_dir)
         .env("CLASSPATH", &cp_joined)
         .arg(format!("-Xmx{}M", config.ram_mb))
-        .arg(format!("-Xms{}M", (config.ram_mb / 2).max(512)))
+        .arg(format!("-Xms{}M", (config.ram_mb * 3 / 4).max(512)))
         .arg("-XX:+UseG1GC")
-        .arg("-XX:MaxGCPauseMillis=40")
+        .arg("-XX:MaxGCPauseMillis=20")
+        .arg("-XX:+ParallelRefProcEnabled")
+        .arg("-XX:+UseStringDeduplication")
+        .arg("-XX:+DisableExplicitGC")
+        .arg("-XX:G1NewSizePercent=30")
+        .arg("-XX:G1MaxNewSizePercent=40")
+        .arg("-XX:G1HeapRegionSize=8M")
+        .arg("-XX:G1ReservePercent=20")
+        .arg("-XX:G1HeapWastePercent=5")
+        .arg("-XX:G1MixedGCCountTarget=4")
+        .arg("-XX:InitiatingHeapOccupancyPercent=15")
+        .arg("-XX:G1MixedGCLiveThresholdPercent=90")
+        .arg("-XX:G1RSetUpdatingPauseTimePercent=5")
+        .arg("-XX:SurvivorRatio=32")
+        .arg("-XX:+PerfDisableSharedMem")
+        .arg("-XX:MaxTenuringThreshold=1")
         .arg("-XX:MaxDirectMemorySize=1024M")
         .arg("-Dorg.lwjgl.util.NoChecks=true")
+        .arg("-Djava.net.preferIPv4Stack=true")
+        .arg("-Djava.net.preferIPv4Addresses=true")
+        .arg("-Dnetworkaddress.cache.ttl=30")
+        .arg("-Dlog4j2.formatMsgNoLookups=true")
         .arg(format!("-Djava.library.path={}", natives_dir.to_string_lossy()))
         .arg("-Dminecraft.launcher.brand=WIST-Launcher")
         .arg("-Dminecraft.launcher.version=0.4.0");
@@ -758,13 +957,15 @@ async fn launch_minecraft(
         .arg("--accessToken")
         .arg("0")
         .arg("--userType")
-        .arg("legacy")
-        .stderr(Stdio::piped());
+        .arg("legacy");
+
+    let stderr_file = fs::File::create(logs_dir.join("jvm-stderr.log")).ok();
+    cmd.stderr(stderr_file.map(Stdio::from).unwrap_or(Stdio::null()));
 
     let mut discord_detail = format!("Играет в Minecraft {} (Fabric)", game_version);
     if let Some(ref srv) = server_address {
         let trimmed = srv.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && is_valid_server(trimmed) {
             config.last_server = trimmed.to_string();
             let _ = save_config(config.clone());
             discord_detail = format!("На сервере {} ({})", trimmed, game_version);
@@ -782,19 +983,17 @@ async fn launch_minecraft(
 
     #[cfg(target_os = "windows")]
     if config.high_priority {
-        cmd.creation_flags(0x00000080); // HIGH_PRIORITY_CLASS
+        cmd.creation_flags(0x00008000);
     }
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Не удалось запустить Java ({}). Ошибка: {}", java_bin, e))?;
 
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(Duration::from_millis(3000)).await;
     if let Ok(Some(status)) = child.try_wait() {
-        let mut err_out = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let _ = stderr.read_to_string(&mut err_out);
-        }
+        let err_path = logs_dir.join("jvm-stderr.log");
+        let err_out = fs::read_to_string(&err_path).unwrap_or_default();
         let first_line = err_out
             .lines()
             .find(|l| !l.trim().is_empty())
@@ -838,19 +1037,19 @@ async fn build_and_cache_profile(
     natives_dir: &Path,
     assets_dir: &Path,
     cache_file: &Path,
+    meta_cache_dir: &Path,
     emit: &impl Fn(&str, u8),
 ) -> Result<LaunchProfileCache, String> {
     emit(&format!("Поиск манифеста Minecraft {}...", game_version), 8);
     let mojang_host = ["piston-meta", "mojang", "com"].join(".");
     let manifest_url = format!("https://{}/mc/game/version_manifest_v2.json", mojang_host);
-    let manifest: Value = client
-        .get(&manifest_url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
+    let manifest = fetch_json_cached(
+        client,
+        &manifest_url,
+        &meta_cache_dir.join("manifest.json"),
+        3600,
+    )
+    .await?;
 
     let version_url = manifest["versions"]
         .as_array()
@@ -862,26 +1061,24 @@ async fn build_and_cache_profile(
         .ok_or_else(|| format!("Версия {} ещё не вышла на серверах Mojang", game_version))?
         .to_string();
 
-    let version_json: Value = client
-        .get(&version_url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
+    let version_json = fetch_json_cached(
+        client,
+        &version_url,
+        &meta_cache_dir.join(format!("version-{}.json", game_version)),
+        3600,
+    )
+    .await?;
 
     emit(&format!("Получение профиля Fabric {}...", game_version), 14);
     let fabric_host = ["meta", "fabricmc", "net"].join(".");
     let fabric_api_base = format!("https://{}/v2/versions/loader/", fabric_host);
-    let fabric_loaders: Value = client
-        .get(format!("{}{}", fabric_api_base, game_version))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
+    let fabric_loaders = fetch_json_cached(
+        client,
+        &format!("{}{}", fabric_api_base, game_version),
+        &meta_cache_dir.join(format!("fabric-loaders-{}.json", game_version)),
+        3600,
+    )
+    .await?;
 
     let loader_version = fabric_loaders
         .as_array()
@@ -890,24 +1087,25 @@ async fn build_and_cache_profile(
         .ok_or_else(|| format!("Загрузчик Fabric пока недоступен для {}", game_version))?
         .to_string();
 
-    let fabric_profile: Value = client
-        .get(format!(
-            "{}{}/{}/profile/json",
-            fabric_api_base, game_version, loader_version
-        ))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
+    let fabric_profile_url = format!(
+        "{}{}/{}/profile/json",
+        fabric_api_base, game_version, loader_version
+    );
+    let fabric_profile = fetch_json_cached(
+        client,
+        &fabric_profile_url,
+        &meta_cache_dir.join(format!("fabric-profile-{}-{}.json", game_version, loader_version)),
+        86400,
+    )
+    .await?;
 
     emit("Загрузка ядра client.jar...", 22);
     let client_url = version_json["downloads"]["client"]["url"]
         .as_str()
         .ok_or("Не найдена ссылка на client.jar")?;
+    let client_sha1 = version_json["downloads"]["client"]["sha1"].as_str();
     let client_jar = versions_dir.join(format!("{}.jar", game_version));
-    download_if_missing(client, client_url, &client_jar).await?;
+    download_if_missing_sha1(client, client_url, &client_jar, client_sha1).await?;
 
     let mut classpath: Vec<String> = Vec::new();
     let mut seen_libs: HashSet<String> = HashSet::new();
@@ -915,6 +1113,9 @@ async fn build_and_cache_profile(
     let default_maven = format!("https://{}/", maven_host);
 
     emit("Загрузка библиотек Fabric...", 32);
+    let sem = Arc::new(Semaphore::new(16));
+    let mut lib_tasks = Vec::new();
+
     if let Some(f_libs) = fabric_profile["libraries"].as_array() {
         for lib in f_libs {
             if let Some(name) = lib["name"].as_str() {
@@ -922,9 +1123,18 @@ async fn build_and_cache_profile(
                     let base_url = lib["url"].as_str().unwrap_or(&default_maven);
                     let url = format!("{}{}", base_url, rel);
                     let target = libs_dir.join(&rel);
-                    download_if_missing(client, &url, &target).await?;
-                    if seen_libs.insert(rel) {
+                    if seen_libs.insert(rel.clone()) {
                         classpath.push(target.to_string_lossy().to_string());
+                    }
+                    if !target.exists() {
+                        let permit = sem.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+                        let cli = client.clone();
+                        let target_c = target.clone();
+                        lib_tasks.push(tokio::spawn(async move {
+                            let res = download_if_missing_sha1(&cli, &url, &target_c, None).await;
+                            drop(permit);
+                            res
+                        }));
                     }
                 }
             }
@@ -932,6 +1142,9 @@ async fn build_and_cache_profile(
     }
 
     emit("Загрузка библиотек Mojang и natives...", 46);
+    let natives_marker = natives_dir.join(".extracted");
+    let natives_already = natives_marker.exists();
+
     if let Some(m_libs) = version_json["libraries"].as_array() {
         for lib in m_libs {
             let mut allowed = true;
@@ -954,15 +1167,33 @@ async fn build_and_cache_profile(
                     artifact.get("path").and_then(|v| v.as_str()),
                     artifact.get("url").and_then(|v| v.as_str()),
                 ) {
+                    let sha1 = artifact.get("sha1").and_then(|v| v.as_str());
                     if !is_windows_x64_artifact(path_str) {
                         continue;
                     }
                     let target = libs_dir.join(path_str);
-                    download_if_missing(client, url, &target).await?;
                     if seen_libs.insert(path_str.to_string()) {
                         classpath.push(target.to_string_lossy().to_string());
                     }
-                    if path_str.contains("natives-windows") {
+                    if !target.exists() {
+                        let permit = sem.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+                        let cli = client.clone();
+                        let url_c = url.to_string();
+                        let target_c = target.clone();
+                        let sha1_c = sha1.map(|s| s.to_string());
+                        lib_tasks.push(tokio::spawn(async move {
+                            let res = download_if_missing_sha1(
+                                &cli,
+                                &url_c,
+                                &target_c,
+                                sha1_c.as_deref(),
+                            )
+                            .await;
+                            drop(permit);
+                            res
+                        }));
+                    }
+                    if path_str.contains("natives-windows") && !natives_already {
                         if let Ok(zip_bytes) = fs::read(&target) {
                             if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(zip_bytes)) {
                                 for i in 0..archive.len() {
@@ -998,18 +1229,30 @@ async fn build_and_cache_profile(
                         native_obj.get("url").and_then(|v| v.as_str()),
                     ) {
                         let target = libs_dir.join(path_str);
-                        download_if_missing(client, url, &target).await?;
-                        if let Ok(zip_bytes) = fs::read(&target) {
-                            if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(zip_bytes)) {
-                                for i in 0..archive.len() {
-                                    if let Ok(mut file) = archive.by_index(i) {
-                                        let out_name = file.name().to_string();
-                                        if out_name.ends_with(".dll") {
-                                            if let Some(fname) = Path::new(&out_name).file_name() {
-                                                let out_path = natives_dir.join(fname);
-                                                if !out_path.exists() {
-                                                    if let Ok(mut out_f) = fs::File::create(&out_path) {
-                                                        let _ = std::io::copy(&mut file, &mut out_f);
+                        if !target.exists() {
+                            let permit = sem.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+                            let cli = client.clone();
+                            let url_c = url.to_string();
+                            let target_c = target.clone();
+                            lib_tasks.push(tokio::spawn(async move {
+                                let res = download_if_missing_sha1(&cli, &url_c, &target_c, None).await;
+                                drop(permit);
+                                res
+                            }));
+                        }
+                        if !natives_already {
+                            if let Ok(zip_bytes) = fs::read(&target) {
+                                if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(zip_bytes)) {
+                                    for i in 0..archive.len() {
+                                        if let Ok(mut file) = archive.by_index(i) {
+                                            let out_name = file.name().to_string();
+                                            if out_name.ends_with(".dll") {
+                                                if let Some(fname) = Path::new(&out_name).file_name() {
+                                                    let out_path = natives_dir.join(fname);
+                                                    if !out_path.exists() {
+                                                        if let Ok(mut out_f) = fs::File::create(&out_path) {
+                                                            let _ = std::io::copy(&mut file, &mut out_f);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1022,6 +1265,13 @@ async fn build_and_cache_profile(
                 }
             }
         }
+    }
+
+    for t in lib_tasks {
+        let _ = t.await;
+    }
+    if !natives_already {
+        let _ = fs::write(&natives_marker, "ok");
     }
 
     classpath.push(client_jar.to_string_lossy().to_string());
@@ -1037,7 +1287,7 @@ async fn build_and_cache_profile(
     let index_file = assets_dir
         .join("indexes")
         .join(format!("{}.json", asset_index_id));
-    download_if_missing(client, asset_index_url, &index_file).await?;
+    download_if_missing_sha1(client, asset_index_url, &index_file, None).await?;
 
     let index_content: Value =
         serde_json::from_str(&fs::read_to_string(&index_file).map_err(|e| e.to_string())?)
@@ -1060,8 +1310,9 @@ async fn build_and_cache_profile(
                         let permit = sem.clone().acquire_owned().await.map_err(|e| e.to_string())?;
                         let cli = client.clone();
                         let url = format!("{}{}/{}", resources_base, prefix, hash_str);
+                        let hash_c = hash_str.clone();
                         tasks.push(tokio::spawn(async move {
-                            let res = download_if_missing(&cli, &url, &obj_path).await;
+                            let res = download_if_missing_sha1(&cli, &url, &obj_path, Some(&hash_c)).await;
                             drop(permit);
                             res
                         }));
@@ -1085,6 +1336,8 @@ async fn build_and_cache_profile(
         for item in f_jvm {
             if let Some(s) = item.as_str() {
                 extra_jvm_args.push(s.to_string());
+            } else if let Some(val) = item["value"].as_str() {
+                extra_jvm_args.push(val.to_string());
             }
         }
     }
@@ -1096,8 +1349,10 @@ async fn build_and_cache_profile(
 
     let cache = LaunchProfileCache {
         cache_rev: CURRENT_CACHE_REV,
+        game_version: game_version.to_string(),
         main_class,
         asset_index_id,
+        classpath_sig: classpath_signature(&classpath),
         classpath,
         extra_jvm_args,
     };
@@ -1117,6 +1372,7 @@ pub fn run() {
             create_offline_account,
             auto_detect_java,
             open_mods_folder,
+            open_instance_folder,
             get_last_visited_server,
             clear_version_cache,
             search_modrinth_mods,
