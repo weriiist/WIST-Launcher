@@ -1,3 +1,4 @@
+use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -6,13 +7,94 @@ use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Semaphore;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
+
+const DISCORD_APP_ID: &str = "1586301799336382537";
+
+#[derive(Clone, Debug)]
+struct DiscordStatus {
+    details: String,
+    state: String,
+    start_ts: i64,
+}
+
+static DISCORD_STATE: OnceLock<Mutex<DiscordStatus>> = OnceLock::new();
+
+fn current_unix_ts() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn update_discord_presence(details: &str, state: &str) {
+    if let Some(lock) = DISCORD_STATE.get() {
+        if let Ok(mut st) = lock.lock() {
+            st.details = details.to_string();
+            st.state = state.to_string();
+            st.start_ts = current_unix_ts();
+        }
+    }
+}
+
+fn start_discord_worker() {
+    let init = DiscordStatus {
+        details: "В меню WIST Launcher v0.4.0".to_string(),
+        state: "Выбирает сборку Fabric".to_string(),
+        start_ts: current_unix_ts(),
+    };
+    let _ = DISCORD_STATE.set(Mutex::new(init));
+
+    std::thread::spawn(|| {
+        let mut client: Option<DiscordIpcClient> = None;
+        let mut last_sent = String::new();
+
+        loop {
+            let snapshot = DISCORD_STATE
+                .get()
+                .and_then(|m| m.lock().ok().map(|s| s.clone()));
+
+            if let Some(st) = snapshot {
+                if client.is_none() {
+                    if let Ok(mut c) = DiscordIpcClient::new(DISCORD_APP_ID) {
+                        if c.connect().is_ok() {
+                            client = Some(c);
+                            last_sent.clear();
+                        }
+                    }
+                }
+
+                if let Some(ref mut c) = client {
+                    let sig = format!("{}|{}|{}", st.details, st.state, st.start_ts);
+                    if sig != last_sent {
+                        let payload = activity::Activity::new()
+                            .details(&st.details)
+                            .state(&st.state)
+                            .timestamps(activity::Timestamps::new().start(st.start_ts))
+                            .assets(
+                                activity::Assets::new()
+                                    .large_image("wist_logo")
+                                    .large_text("WIST Launcher • Ultra-Optimized"),
+                            );
+                        if c.set_activity(payload).is_ok() {
+                            last_sent = sig;
+                        } else {
+                            let _ = c.close();
+                            client = None;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Account {
@@ -253,7 +335,7 @@ fn load_config() -> LauncherConfig {
         }],
         active_username: default_user,
         selected_version: "1.21.4".to_string(),
-        ram_mb: 3072,
+        ram_mb: 4096,
         java_path: detect_java_internal(),
         auto_java: true,
         high_priority: true,
@@ -283,6 +365,23 @@ fn create_offline_account(username: String) -> Account {
 #[tauri::command]
 fn auto_detect_java() -> String {
     detect_java_internal()
+}
+
+#[tauri::command]
+fn open_mods_folder(game_version: String) -> Result<(), String> {
+    let dir = get_base_dir()
+        .join("instances")
+        .join(&game_version)
+        .join("mods");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -335,7 +434,7 @@ fn clear_version_cache(game_version: String) -> Result<(), String> {
 #[tauri::command]
 async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec<ModrinthHit>, String> {
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.6")
+        .user_agent("WIST-Launcher/0.4.0")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -380,7 +479,7 @@ async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec
 #[tauri::command]
 async fn install_modrinth_mod(project_id: String, game_version: String) -> Result<String, String> {
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.6")
+        .user_agent("WIST-Launcher/0.4.0")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -540,6 +639,7 @@ async fn launch_minecraft(
     let versions_dir = base_dir.join("versions").join(&game_version);
     let instance_dir = base_dir.join("instances").join(&game_version);
     let natives_dir = versions_dir.join("natives");
+    let core_dir = base_dir.join("core");
     let cache_file = versions_dir.join("launch_cache.json");
 
     fs::create_dir_all(&libs_dir).map_err(|e| e.to_string())?;
@@ -547,7 +647,9 @@ async fn launch_minecraft(
     fs::create_dir_all(assets_dir.join("objects")).map_err(|e| e.to_string())?;
     fs::create_dir_all(&versions_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(instance_dir.join("mods")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(instance_dir.join("resourcepacks")).map_err(|e| e.to_string())?;
     fs::create_dir_all(&natives_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&core_dir).map_err(|e| e.to_string())?;
 
     let emit = |stage: &str, percent: u8| {
         let _ = app.emit(
@@ -560,7 +662,7 @@ async fn launch_minecraft(
     };
 
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.3.6")
+        .user_agent("WIST-Launcher/0.4.0")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -619,9 +721,19 @@ async fn launch_minecraft(
         .arg(format!("-Xms{}M", (config.ram_mb / 2).max(512)))
         .arg("-XX:+UseG1GC")
         .arg("-XX:MaxGCPauseMillis=40")
+        .arg("-XX:MaxDirectMemorySize=1024M")
+        .arg("-Dorg.lwjgl.util.NoChecks=true")
         .arg(format!("-Djava.library.path={}", natives_dir.to_string_lossy()))
         .arg("-Dminecraft.launcher.brand=WIST-Launcher")
-        .arg("-Dminecraft.launcher.version=0.3.6");
+        .arg("-Dminecraft.launcher.version=0.4.0");
+
+    let wist_core_jar = core_dir.join(format!("wist-core-{}.jar", game_version));
+    let wist_core_universal = core_dir.join("wist-core.jar");
+    if wist_core_jar.exists() {
+        cmd.arg(format!("-Dfabric.addMods={}", wist_core_jar.to_string_lossy()));
+    } else if wist_core_universal.exists() {
+        cmd.arg(format!("-Dfabric.addMods={}", wist_core_universal.to_string_lossy()));
+    }
 
     for extra in &profile_cache.extra_jvm_args {
         let trimmed = extra.trim();
@@ -649,11 +761,13 @@ async fn launch_minecraft(
         .arg("legacy")
         .stderr(Stdio::piped());
 
-    if let Some(srv) = server_address {
+    let mut discord_detail = format!("Играет в Minecraft {} (Fabric)", game_version);
+    if let Some(ref srv) = server_address {
         let trimmed = srv.trim();
         if !trimmed.is_empty() {
             config.last_server = trimmed.to_string();
             let _ = save_config(config.clone());
+            discord_detail = format!("На сервере {} ({})", trimmed, game_version);
             if game_version == "1.16.5" {
                 let parts: Vec<&str> = trimmed.split(':').collect();
                 cmd.arg("--server").arg(parts[0]);
@@ -690,6 +804,10 @@ async fn launch_minecraft(
 
     emit("Игра запущена!", 100);
     let _ = app.emit("game-state", true);
+    update_discord_presence(
+        &discord_detail,
+        &format!("Ник: {} • WIST Engine", active_acc.username),
+    );
 
     if config.close_on_launch {
         app.exit(0);
@@ -701,6 +819,7 @@ async fn launch_minecraft(
     std::thread::spawn(move || {
         let _ = child.wait();
         let _ = app_clone.emit("game-state", false);
+        update_discord_presence("В меню WIST Launcher v0.4.0", "Выбирает сборку Fabric");
         if let Some(win) = app_clone.get_webview_window("main") {
             let _ = win.unminimize();
             let _ = win.set_focus();
@@ -990,12 +1109,14 @@ async fn build_and_cache_profile(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    start_discord_worker();
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             load_config,
             save_config,
             create_offline_account,
             auto_detect_java,
+            open_mods_folder,
             get_last_visited_server,
             clear_version_cache,
             search_modrinth_mods,

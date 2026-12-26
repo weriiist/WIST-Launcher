@@ -22,6 +22,7 @@ import {
   Globe,
   Zap,
   ShieldCheck,
+  FolderOpen,
 } from "lucide-react";
 
 interface Account {
@@ -62,6 +63,35 @@ const FABRIC_VERSIONS = [
   { id: "26.3", label: "Minecraft 26.3" },
 ];
 
+const WIST_MODPACKS = [
+  {
+    id: "pvp-ultra",
+    title: "WIST PvP Ultra FPS",
+    badge: "МАКСИМАЛЬНЫЙ FPS",
+    desc: "Сбалансированная киберспортивная сборка: убирает фризы в хабах, ускоряет рендер сущностей, ников и чанков.",
+    mods: [
+      { id: "P7dR8mSH", name: "Fabric API" },
+      { id: "AANobbMI", name: "Sodium" },
+      { id: "gvQqBUqZ", name: "Lithium" },
+      { id: "5ZwdcRci", name: "ImmediatelyFast" },
+      { id: "NNAgCjsB", name: "Entity Culling" },
+      { id: "uXXizFIs", name: "FerriteCore" },
+    ],
+  },
+  {
+    id: "smooth-core",
+    title: "WIST Lite Core",
+    badge: "ДЛЯ СЛАБЫХ ПК",
+    desc: "Минималистичный набор только из самых критичных оптимизаторов движка без изменения ванильного поведения.",
+    mods: [
+      { id: "P7dR8mSH", name: "Fabric API" },
+      { id: "AANobbMI", name: "Sodium" },
+      { id: "gvQqBUqZ", name: "Lithium" },
+      { id: "uXXizFIs", name: "FerriteCore" },
+    ],
+  },
+];
+
 export default function App() {
   const [tab, setTab] = useState<"play" | "accounts" | "mods" | "modpacks" | "cosmetics" | "settings">("play");
   const [config, setConfig] = useState<LauncherConfig | null>(null);
@@ -83,6 +113,8 @@ export default function App() {
   const [searchingMods, setSearchingMods] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [modMsg, setModMsg] = useState<string>("");
+  const [installingPackId, setInstallingPackId] = useState<string | null>(null);
+  const [packStatus, setPackStatus] = useState<string>("");
 
   useEffect(() => {
     invoke<LauncherConfig>("load_config")
@@ -141,6 +173,11 @@ export default function App() {
     setInstalledMods(list);
   };
 
+  const handleOpenModsFolder = async () => {
+    if (!config) return;
+    await invoke("open_mods_folder", { gameVersion: config.selected_version });
+  };
+
   const handleSearchMods = async (q = modQuery, ver = config?.selected_version || "1.21.4") => {
     setSearchingMods(true);
     setModMsg("");
@@ -173,6 +210,29 @@ export default function App() {
     } finally {
       setInstallingId(null);
     }
+  };
+
+  const handleInstallModpack = async (pack: (typeof WIST_MODPACKS)[number]) => {
+    if (!config || installingPackId) return;
+    setInstallingPackId(pack.id);
+    let installedCount = 0;
+    for (const m of pack.mods) {
+      setPackStatus(`Установка ${m.name} для ${config.selected_version}...`);
+      try {
+        await invoke<string>("install_modrinth_mod", {
+          projectId: m.id,
+          gameVersion: config.selected_version,
+        });
+        installedCount++;
+      } catch {
+        // Пропускаем мод, если автор ещё не выпустил его под самую новую версию
+      }
+    }
+    await refreshInstalledMods(config.selected_version);
+    setPackStatus(
+      `Готово! Установлено модов: ${installedCount} из ${pack.mods.length} в сборку ${config.selected_version}.`
+    );
+    setInstallingPackId(null);
   };
 
   const handleDeleteMod = async (filename: string) => {
@@ -268,7 +328,7 @@ export default function App() {
         <div className="titlebar-brand" data-tauri-drag-region>
           <span className="brand-dot" />
           <span>WIST LAUNCHER</span>
-          <span className="version-pill">v0.3.0</span>
+          <span className="version-pill">v0.4.0</span>
         </div>
 
         <div className="window-controls">
@@ -363,7 +423,7 @@ export default function App() {
               <div className="glass-card hero-card">
                 <div>
                   <span className="version-pill" style={{ display: "inline-block", marginBottom: 10 }}>
-                    WIST ENGINE • ULTRA PERFORMANCE
+                    WIST ENGINE • ULTRA PERFORMANCE • DISCORD RPC
                   </span>
                   <h1 style={{ fontSize: 28, fontWeight: 800, letterSpacing: "-0.02em", marginBottom: 6 }}>
                     Добро пожаловать в WIST
@@ -373,7 +433,6 @@ export default function App() {
                   </p>
                 </div>
 
-                {/* 2 плашки с фиолетовым пейзажем Энда с шейдерами и описанием клиента */}
                 <div className="end-showcase-grid">
                   <div className="end-banner-card end-banner-pvp">
                     <svg className="end-islands-svg" viewBox="0 0 400 180" preserveAspectRatio="none">
@@ -423,16 +482,15 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Нижний ряд из 3 карточек (вместо Папки сборки — кнопка захода на последний сервер) */}
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1.25fr", gap: 12 }}>
-                  <div className="glass-card" style={{ padding: 13, background: "rgba(0,0,0,0.3)" }}>
+                  <div className="glass-card" style={{ padding: 13, background: "rgba(0,0,0,0.3)", borderRadius: 16 }}>
                     <div style={{ fontSize: 11, color: "rgba(255,255,255,0.5)", marginBottom: 3 }}>
                       АКТИВНЫЙ ПРОФИЛЬ
                     </div>
                     <div style={{ fontSize: 15, fontWeight: 700 }}>{config.active_username}</div>
                   </div>
 
-                  <div className="glass-card" style={{ padding: 13, background: "rgba(0,0,0,0.3)" }}>
+                  <div className="glass-card" style={{ padding: 13, background: "rgba(0,0,0,0.3)", borderRadius: 16 }}>
                     <div style={{ fontSize: 11, color: "rgba(255,255,255,0.5)", marginBottom: 3 }}>
                       ВЫДЕЛЕНО ПАМЯТИ
                     </div>
@@ -442,7 +500,14 @@ export default function App() {
                   {editingServer ? (
                     <div
                       className="glass-card"
-                      style={{ padding: "8px 10px", background: "rgba(0,0,0,0.45)", display: "flex", gap: 6, alignItems: "center" }}
+                      style={{
+                        padding: "8px 10px",
+                        background: "rgba(0,0,0,0.45)",
+                        borderRadius: 16,
+                        display: "flex",
+                        gap: 6,
+                        alignItems: "center",
+                      }}
                     >
                       <input
                         className="input-glass"
@@ -454,7 +519,7 @@ export default function App() {
                       />
                       <button
                         className="btn-secondary"
-                        style={{ height: 34, padding: "0 10px" }}
+                        style={{ height: 34, padding: "0 12px" }}
                         onClick={handleSaveQuickServer}
                       >
                         OK
@@ -494,7 +559,7 @@ export default function App() {
                       </button>
                       <button
                         className="btn-secondary"
-                        style={{ height: "100%", padding: "0 10px", borderRadius: 14 }}
+                        style={{ height: "100%", padding: "0 12px", borderRadius: 16 }}
                         onClick={() => setEditingServer(true)}
                         title="Изменить IP сервера"
                       >
@@ -630,6 +695,7 @@ export default function App() {
                       className="glass-card"
                       style={{
                         padding: "12px 16px",
+                        borderRadius: 16,
                         display: "flex",
                         alignItems: "center",
                         justifyContent: "space-between",
@@ -656,7 +722,7 @@ export default function App() {
                         ) : (
                           <button
                             className="btn-secondary"
-                            style={{ height: 34, padding: "0 12px" }}
+                            style={{ height: 34, padding: "0 14px" }}
                             onClick={() => updateConfig({ ...config, active_username: acc.username })}
                           >
                             Выбрать
@@ -685,17 +751,23 @@ export default function App() {
                 <div>
                   <h2 style={{ fontSize: 20, fontWeight: 800 }}>Каталог модов Modrinth</h2>
                   <p style={{ fontSize: 12, color: "rgba(255,255,255,0.65)" }}>
-                    Автофильтр строго под Fabric {config.selected_version} • Папка instances/{config.selected_version}/mods
+                    Автофильтр строго под Fabric {config.selected_version}
                   </p>
                 </div>
-                <button
-                  className="btn-secondary"
-                  disabled={installingId !== null}
-                  onClick={() => handleInstallMod("P7dR8mSH", "Fabric API")}
-                >
-                  <Download size={15} />
-                  <span>{installingId === "P7dR8mSH" ? "Установка..." : "Установить Fabric API"}</span>
-                </button>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button className="btn-secondary" onClick={handleOpenModsFolder}>
+                    <FolderOpen size={15} />
+                    <span>Папка модов</span>
+                  </button>
+                  <button
+                    className="btn-secondary"
+                    disabled={installingId !== null}
+                    onClick={() => handleInstallMod("P7dR8mSH", "Fabric API")}
+                  >
+                    <Download size={15} />
+                    <span>{installingId === "P7dR8mSH" ? "Установка..." : "Fabric API"}</span>
+                  </button>
+                </div>
               </div>
 
               <div style={{ display: "flex", gap: 10 }}>
@@ -725,6 +797,7 @@ export default function App() {
                       className="glass-card"
                       style={{
                         padding: 12,
+                        borderRadius: 16,
                         background: "rgba(0,0,0,0.28)",
                         display: "flex",
                         alignItems: "center",
@@ -748,7 +821,7 @@ export default function App() {
                       </div>
                       <button
                         className="btn-secondary"
-                        style={{ height: 34, padding: "0 12px" }}
+                        style={{ height: 34, padding: "0 14px" }}
                         disabled={installingId !== null}
                         onClick={() => handleInstallMod(hit.project_id, hit.title)}
                       >
@@ -761,7 +834,15 @@ export default function App() {
 
                 <div
                   className="glass-card"
-                  style={{ padding: 12, background: "rgba(0,0,0,0.28)", display: "flex", flexDirection: "column", gap: 8, overflowY: "auto" }}
+                  style={{
+                    padding: 12,
+                    borderRadius: 16,
+                    background: "rgba(0,0,0,0.28)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    overflowY: "auto",
+                  }}
                 >
                   <div style={{ fontSize: 12, fontWeight: 800, color: "#d8b4fe" }}>
                     УСТАНОВЛЕНО ({installedMods.length})
@@ -778,8 +859,8 @@ export default function App() {
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "space-between",
-                          padding: "8px 10px",
-                          borderRadius: 10,
+                          padding: "8px 12px",
+                          borderRadius: 12,
                           background: "rgba(255,255,255,0.04)",
                           fontSize: 12,
                           gap: 8,
@@ -790,7 +871,7 @@ export default function App() {
                         </span>
                         <button
                           className="win-btn close"
-                          style={{ width: 24, height: 24, flexShrink: 0 }}
+                          style={{ width: 26, height: 26, flexShrink: 0 }}
                           onClick={() => handleDeleteMod(fname)}
                           title="Удалить мод"
                         >
@@ -804,28 +885,100 @@ export default function App() {
             </div>
           )}
 
-          {tab === "modpacks" && (
-            <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <span className="version-pill" style={{ width: "fit-content" }}>
-                СКОРО В v0.4.0
-              </span>
-              <h2 style={{ fontSize: 22, fontWeight: 800 }}>Авторские сборки WIST на буст FPS</h2>
-              <p style={{ fontSize: 14, color: "rgba(255,255,255,0.75)", lineHeight: 1.6, maxWidth: 620 }}>
-                Скоро в v0.4.0 добавлю готовые сборки от себя на каждую версию (1.16.5, 1.21.4, 1.21.11 и 26.3)
-                на максимальный буст FPS и плавность в PvP — установка будет работать в 1 клик.
-              </p>
+          {tab === "modpacks" && config && (
+            <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div>
+                <h2 style={{ fontSize: 20, fontWeight: 800, marginBottom: 4 }}>
+                  Авторские FPS-сборки WIST ({config.selected_version})
+                </h2>
+                <p style={{ fontSize: 13, color: "rgba(255,255,255,0.65)" }}>
+                  Установка проверенной оптимизирующей связки модов с Modrinth в 1 клик под выбранную версию.
+                </p>
+              </div>
+
+              {packStatus && (
+                <div
+                  className="glass-card"
+                  style={{
+                    padding: "10px 14px",
+                    borderRadius: 14,
+                    background: "rgba(147, 51, 234, 0.16)",
+                    fontSize: 13,
+                    color: "#e9d5ff",
+                  }}
+                >
+                  {packStatus}
+                </div>
+              )}
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
+                {WIST_MODPACKS.map((pack) => (
+                  <div
+                    key={pack.id}
+                    className="glass-card"
+                    style={{
+                      padding: 18,
+                      borderRadius: 18,
+                      background: "rgba(0,0,0,0.3)",
+                      display: "flex",
+                      flexDirection: "column",
+                      justifyContent: "space-between",
+                      gap: 14,
+                    }}
+                  >
+                    <div>
+                      <span className="version-pill" style={{ display: "inline-block", marginBottom: 8 }}>
+                        {pack.badge}
+                      </span>
+                      <div style={{ fontSize: 17, fontWeight: 800, marginBottom: 6 }}>{pack.title}</div>
+                      <p style={{ fontSize: 12, color: "rgba(255,255,255,0.7)", lineHeight: 1.5, marginBottom: 10 }}>
+                        {pack.desc}
+                      </p>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                        {pack.mods.map((m) => (
+                          <span
+                            key={m.id}
+                            style={{
+                              fontSize: 11,
+                              padding: "3px 9px",
+                              borderRadius: 999,
+                              background: "rgba(255,255,255,0.06)",
+                              border: "1px solid rgba(255,255,255,0.1)",
+                            }}
+                          >
+                            {m.name}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    <button
+                      className="btn-secondary"
+                      style={{ width: "100%", height: 42 }}
+                      disabled={installingPackId !== null}
+                      onClick={() => handleInstallModpack(pack)}
+                    >
+                      <Download size={15} />
+                      <span>
+                        {installingPackId === pack.id
+                          ? "Установка сборки..."
+                          : `Установить на ${config.selected_version}`}
+                      </span>
+                    </button>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
           {tab === "cosmetics" && (
             <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <span className="version-pill" style={{ width: "fit-content" }}>
-                СКОРО В v0.4.0 / v0.5.0
+                СКОРО В v0.5.0
               </span>
               <h2 style={{ fontSize: 22, fontWeight: 800 }}>WIST 3D-Косметика</h2>
               <p style={{ fontSize: 14, color: "rgba(255,255,255,0.75)", lineHeight: 1.6, maxWidth: 620 }}>
-                3D-крылья, ауры и королевское гало появятся в следующих обновлениях v0.4.0 / v0.5.0 вместе с
-                внутренним ядром клиента.
+                3D-крылья, ауры и королевское гало появятся в следующем обновлении v0.5.0.
               </p>
             </div>
           )}
@@ -875,7 +1028,15 @@ export default function App() {
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
                 <label
                   className="glass-card"
-                  style={{ padding: 12, background: "rgba(0,0,0,0.28)", display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }}
+                  style={{
+                    padding: 14,
+                    borderRadius: 16,
+                    background: "rgba(0,0,0,0.28)",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    cursor: "pointer",
+                  }}
                 >
                   <input
                     type="checkbox"
@@ -888,7 +1049,15 @@ export default function App() {
 
                 <label
                   className="glass-card"
-                  style={{ padding: 12, background: "rgba(0,0,0,0.28)", display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }}
+                  style={{
+                    padding: 14,
+                    borderRadius: 16,
+                    background: "rgba(0,0,0,0.28)",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    cursor: "pointer",
+                  }}
                 >
                   <input
                     type="checkbox"
