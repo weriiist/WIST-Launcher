@@ -904,6 +904,7 @@ async fn launch_minecraft(
         .arg("-XX:+ParallelRefProcEnabled")
         .arg("-XX:+UseStringDeduplication")
         .arg("-XX:+DisableExplicitGC")
+        .arg("-XX:+UnlockExperimentalVMOptions")
         .arg("-XX:G1NewSizePercent=30")
         .arg("-XX:G1MaxNewSizePercent=40")
         .arg("-XX:G1HeapRegionSize=8M")
