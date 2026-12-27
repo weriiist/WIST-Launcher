@@ -149,7 +149,7 @@ struct LaunchProfileCache {
     classpath_sig: String,
 }
 
-const CURRENT_CACHE_REV: u8 = 6;
+const CURRENT_CACHE_REV: u8 = 7;
 
 #[derive(Serialize, Clone)]
 struct ProgressPayload {
@@ -320,21 +320,25 @@ async fn ensure_zulu_java(
             None => continue,
         };
         if file.name().ends_with('/') {
-            let _ = fs::create_dir_all(&outpath);
+            fs::create_dir_all(&outpath)
+                .map_err(|e| format!("Не удалось создать папку Java {}: {}", outpath.display(), e))?;
         } else {
-            if let Some(p) = outpath.parent() {
-                let _ = fs::create_dir_all(p);
+            if let Some(parent) = outpath.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Не удалось создать папку Java {}: {}", parent.display(), e))?;
             }
-            if let Ok(mut outfile) = fs::File::create(&outpath) {
-                let _ = std::io::copy(&mut file, &mut outfile);
-            }
+            let mut outfile = fs::File::create(&outpath)
+                .map_err(|e| format!("Не удалось создать файл Java {}: {}", outpath.display(), e))?;
+            std::io::copy(&mut file, &mut outfile)
+                .map_err(|e| format!("Не удалось распаковать Java {}: {}", outpath.display(), e))?;
         }
     }
 
     let found = find_javaw_recursive(&runtime_dir)
         .map(|p| p.to_string_lossy().to_string())
         .ok_or_else(|| "javaw.exe не найден после распаковки Azul Zulu".to_string())?;
-    let _ = fs::write(&version_marker, major.to_string());
+    fs::write(&version_marker, major.to_string())
+        .map_err(|e| format!("Не удалось сохранить маркер версии Java: {}", e))?;
     Ok(found)
 }
 
@@ -378,22 +382,8 @@ fn load_config() -> LauncherConfig {
     };
     let _ = save_config(cfg.clone());
 
-    let cfg_clone = cfg.clone();
-    std::thread::spawn(move || {
-        if cfg_clone.auto_java {
-            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                rt.block_on(async {
-                    let client = reqwest::Client::builder()
-                        .user_agent("WIST-Launcher/0.4.0")
-                        .build()
-                        .ok();
-                    if let Some(cli) = client {
-                        let _ = ensure_zulu_java(&cli, &cfg_clone.selected_version, &|_, _| {}).await;
-                    }
-                });
-            }
-        }
-    });
+    // Java is prepared by launch_minecraft only. This avoids two installers writing
+    // to the same runtime directory when the user presses Play during preload.
 
     cfg
 }
@@ -668,33 +658,69 @@ async fn download_if_missing_sha1(
     expected_sha1: Option<&str>,
 ) -> Result<(), String> {
     if path.exists() {
-        if let Some(exp) = expected_sha1 {
+        if let Some(expected) = expected_sha1 {
             if let Ok(bytes) = fs::read(path) {
                 let mut hasher = Sha1::new();
                 hasher.update(&bytes);
-                let got = format!("{:x}", hasher.finalize());
-                if got.eq_ignore_ascii_case(exp) {
+                let actual = format!("{:x}", hasher.finalize());
+                if actual.eq_ignore_ascii_case(expected) {
                     return Ok(());
                 }
             }
             let _ = fs::remove_file(path);
-        } else {
+        } else if fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
             return Ok(());
+        } else {
+            let _ = fs::remove_file(path);
         }
     }
+
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку {}: {}", parent.display(), e))?;
     }
-    let resp = client
+
+    let response = client
         .get(url)
         .send()
         .await
         .map_err(|e| format!("Ошибка сети {}: {}", url, e))?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {} при загрузке {}", resp.status(), url));
+    if !response.status().is_success() {
+        return Err(format!("HTTP {} при загрузке {}", response.status(), url));
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    fs::write(path, &bytes).map_err(|e| e.to_string())
+
+    let bytes = response.bytes().await.map_err(|e| format!("Ошибка чтения загрузки {}: {}", url, e))?;
+    if bytes.is_empty() {
+        return Err(format!("Сервер вернул пустой файл: {}", url));
+    }
+
+    if let Some(expected) = expected_sha1 {
+        let mut hasher = Sha1::new();
+        hasher.update(&bytes);
+        let actual = format!("{:x}", hasher.finalize());
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!("SHA-1 не совпадает для {}: ожидался {}, получен {}", path.display(), expected, actual));
+        }
+    }
+
+    // Write beside the destination, then rename: interrupted downloads never
+    // leave a truncated file that the next launch could mistake for a complete one.
+    let file_name = path.file_name()
+        .ok_or_else(|| format!("Некорректный путь для загрузки: {}", path.display()))?;
+    let mut temp_name = file_name.to_os_string();
+    temp_name.push(".part");
+    let temp_path = path.with_file_name(temp_name);
+    let _ = fs::remove_file(&temp_path);
+    fs::write(&temp_path, &bytes)
+        .map_err(|e| format!("Не удалось записать временный файл {}: {}", temp_path.display(), e))?;
+
+    if path.exists() {
+        fs::remove_file(path).map_err(|e| format!("Не удалось заменить {}: {}", path.display(), e))?;
+    }
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("Не удалось завершить загрузку {}: {}", path.display(), error));
+    }
+    Ok(())
 }
 
 fn maven_to_path(coords: &str) -> Option<String> {
@@ -1127,7 +1153,7 @@ async fn build_and_cache_profile(
                     if seen_libs.insert(rel.clone()) {
                         classpath.push(target.to_string_lossy().to_string());
                     }
-                    if !target.exists() {
+                    {
                         let permit = sem.clone().acquire_owned().await.map_err(|e| e.to_string())?;
                         let cli = client.clone();
                         let target_c = target.clone();
@@ -1144,7 +1170,14 @@ async fn build_and_cache_profile(
 
     emit("Загрузка библиотек Mojang и natives...", 46);
     let natives_marker = natives_dir.join(".extracted");
-    let natives_already = natives_marker.exists();
+    let natives_already = natives_marker.exists()
+        && fs::read_dir(natives_dir)
+            .map(|entries| entries.flatten().any(|entry| {
+                entry.path().extension().and_then(|ext| ext.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("dll")).unwrap_or(false)
+            }))
+            .unwrap_or(false);
+    let mut native_archives: Vec<PathBuf> = Vec::new();
 
     if let Some(m_libs) = version_json["libraries"].as_array() {
         for lib in m_libs {
@@ -1176,7 +1209,7 @@ async fn build_and_cache_profile(
                     if seen_libs.insert(path_str.to_string()) {
                         classpath.push(target.to_string_lossy().to_string());
                     }
-                    if !target.exists() {
+                    {
                         let permit = sem.clone().acquire_owned().await.map_err(|e| e.to_string())?;
                         let cli = client.clone();
                         let url_c = url.to_string();
@@ -1195,25 +1228,7 @@ async fn build_and_cache_profile(
                         }));
                     }
                     if path_str.contains("natives-windows") && !natives_already {
-                        if let Ok(zip_bytes) = fs::read(&target) {
-                            if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(zip_bytes)) {
-                                for i in 0..archive.len() {
-                                    if let Ok(mut file) = archive.by_index(i) {
-                                        let out_name = file.name().to_string();
-                                        if out_name.ends_with(".dll") {
-                                            if let Some(fname) = Path::new(&out_name).file_name() {
-                                                let out_path = natives_dir.join(fname);
-                                                if !out_path.exists() {
-                                                    if let Ok(mut out_f) = fs::File::create(&out_path) {
-                                                        let _ = std::io::copy(&mut file, &mut out_f);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        native_archives.push(target.clone());
                     }
                 }
             }
@@ -1230,37 +1245,18 @@ async fn build_and_cache_profile(
                         native_obj.get("url").and_then(|v| v.as_str()),
                     ) {
                         let target = libs_dir.join(path_str);
-                        if !target.exists() {
-                            let permit = sem.clone().acquire_owned().await.map_err(|e| e.to_string())?;
-                            let cli = client.clone();
-                            let url_c = url.to_string();
-                            let target_c = target.clone();
-                            lib_tasks.push(tokio::spawn(async move {
-                                let res = download_if_missing_sha1(&cli, &url_c, &target_c, None).await;
-                                drop(permit);
-                                res
-                            }));
-                        }
+                        let classifier_sha1 = native_obj.get("sha1").and_then(|v| v.as_str()).map(str::to_string);
+                        let permit = sem.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+                        let cli = client.clone();
+                        let url_c = url.to_string();
+                        let target_c = target.clone();
+                        lib_tasks.push(tokio::spawn(async move {
+                            let res = download_if_missing_sha1(&cli, &url_c, &target_c, classifier_sha1.as_deref()).await;
+                            drop(permit);
+                            res
+                        }));
                         if !natives_already {
-                            if let Ok(zip_bytes) = fs::read(&target) {
-                                if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(zip_bytes)) {
-                                    for i in 0..archive.len() {
-                                        if let Ok(mut file) = archive.by_index(i) {
-                                            let out_name = file.name().to_string();
-                                            if out_name.ends_with(".dll") {
-                                                if let Some(fname) = Path::new(&out_name).file_name() {
-                                                    let out_path = natives_dir.join(fname);
-                                                    if !out_path.exists() {
-                                                        if let Ok(mut out_f) = fs::File::create(&out_path) {
-                                                            let _ = std::io::copy(&mut file, &mut out_f);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            native_archives.push(target.clone());
                         }
                     }
                 }
@@ -1268,11 +1264,43 @@ async fn build_and_cache_profile(
         }
     }
 
-    for t in lib_tasks {
-        let _ = t.await;
+    // Every library must finish successfully before native archives are opened.
+    for task in lib_tasks {
+        task.await
+            .map_err(|e| format!("Задача загрузки библиотеки аварийно завершилась: {}", e))??;
     }
+
     if !natives_already {
-        let _ = fs::write(&natives_marker, "ok");
+        let mut extracted_any = false;
+        for archive_path in &native_archives {
+            let zip_bytes = fs::read(&archive_path)
+                .map_err(|e| format!("Не удалось прочитать natives-архив {}: {}", archive_path.display(), e))?;
+            let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+                .map_err(|e| format!("Повреждён natives-архив {}: {}", archive_path.display(), e))?;
+            for index in 0..archive.len() {
+                let mut file = archive.by_index(index)
+                    .map_err(|e| format!("Ошибка чтения natives-архива {}: {}", archive_path.display(), e))?;
+                let entry_name = file.name().to_string();
+                if !entry_name.to_lowercase().ends_with(".dll") {
+                    continue;
+                }
+                let filename = Path::new(&entry_name).file_name()
+                    .ok_or_else(|| format!("Некорректное имя DLL в {}", archive_path.display()))?;
+                let output_path = natives_dir.join(filename);
+                let mut output = fs::File::create(&output_path)
+                    .map_err(|e| format!("Не удалось создать {}: {}", output_path.display(), e))?;
+                std::io::copy(&mut file, &mut output)
+                    .map_err(|e| format!("Не удалось распаковать {}: {}", output_path.display(), e))?;
+                extracted_any = true;
+            }
+        }
+        if !extracted_any && !native_archives.is_empty() {
+            return Err("Архивы natives загружены, но DLL не удалось извлечь".to_string());
+        }
+        if extracted_any {
+            fs::write(&natives_marker, "ok")
+                .map_err(|e| format!("Не удалось сохранить маркер natives: {}", e))?;
+        }
     }
 
     classpath.push(client_jar.to_string_lossy().to_string());
@@ -1288,7 +1316,8 @@ async fn build_and_cache_profile(
     let index_file = assets_dir
         .join("indexes")
         .join(format!("{}.json", asset_index_id));
-    download_if_missing_sha1(client, asset_index_url, &index_file, None).await?;
+    let asset_index_sha1 = version_json["assetIndex"]["sha1"].as_str();
+    download_if_missing_sha1(client, asset_index_url, &index_file, asset_index_sha1).await?;
 
     let index_content: Value =
         serde_json::from_str(&fs::read_to_string(&index_file).map_err(|e| e.to_string())?)
@@ -1307,24 +1336,23 @@ async fn build_and_cache_profile(
                     let prefix = hash[0..2].to_string();
                     let hash_str = hash.to_string();
                     let obj_path = assets_dir.join("objects").join(&prefix).join(&hash_str);
-                    if !obj_path.exists() {
-                        let permit = sem.clone().acquire_owned().await.map_err(|e| e.to_string())?;
-                        let cli = client.clone();
-                        let url = format!("{}{}/{}", resources_base, prefix, hash_str);
-                        let hash_c = hash_str.clone();
-                        tasks.push(tokio::spawn(async move {
-                            let res = download_if_missing_sha1(&cli, &url, &obj_path, Some(&hash_c)).await;
-                            drop(permit);
-                            res
-                        }));
-                    }
+                    let permit = sem.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+                    let cli = client.clone();
+                    let url = format!("{}{}/{}", resources_base, prefix, hash_str);
+                    let hash_c = hash_str.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let res = download_if_missing_sha1(&cli, &url, &obj_path, Some(&hash_c)).await;
+                        drop(permit);
+                        res
+                    }));
                 }
             }
         }
 
         let total = tasks.len().max(1);
         for (done, task) in tasks.into_iter().enumerate() {
-            let _ = task.await;
+            task.await
+                .map_err(|e| format!("Задача загрузки ассета аварийно завершилась: {}", e))??;
             if done % 150 == 0 {
                 let pct = 65 + ((done * 30) / total) as u8;
                 emit(&format!("Загрузка ассетов ({}/{})...", done, total), pct);

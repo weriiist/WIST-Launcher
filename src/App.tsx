@@ -122,15 +122,12 @@ export default function App() {
     invoke<LauncherConfig>("load_config")
       .then((cfg) => {
         setConfig(cfg);
-        invoke<string>("get_last_visited_server", {
-          gameVersion: cfg.selected_version,
-          fallback: cfg.last_server || "",
-        }).then((srv) => {
-          setLastServer(srv);
-          setServerDraft(srv);
-        });
       })
-      .catch(console.error);
+      .catch((err) => {
+        console.error("Не удалось загрузить конфигурацию WIST:", err);
+        setStatusIsError(true);
+        setStatusMsg(`Не удалось загрузить настройки: ${String(err)}`);
+      });
 
     const unlistenProgress = listen<ProgressPayload>("launch-progress", (event) => {
       setProgress(event.payload);
@@ -145,36 +142,67 @@ export default function App() {
     return () => {
       unlistenProgress.then((fn) => fn());
       unlistenState.then((fn) => fn());
+      if (saveTimer.current !== null) {
+        window.clearTimeout(saveTimer.current);
+        saveTimer.current = null;
+      }
     };
   }, []);
 
+  // Загружаем адрес сервера только при смене версии, а не при каждом переключении вкладок.
   useEffect(() => {
     if (!config) return;
+    let cancelled = false;
+
     invoke<string>("get_last_visited_server", {
       gameVersion: config.selected_version,
       fallback: config.last_server || "",
-    }).then((srv) => {
-      setLastServer(srv);
-      setServerDraft(srv);
+    })
+      .then((srv) => {
+        if (cancelled) return;
+        setLastServer(srv);
+        setServerDraft(srv);
+      })
+      .catch((err) => {
+        console.error("Не удалось получить последний сервер:", err);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [config?.selected_version]);
+
+  // Список модов загружаем только при открытии вкладки модов.
+  useEffect(() => {
+    if (!config || tab !== "mods") return;
+    refreshInstalledMods(config.selected_version).catch((err) => {
+      setModMsg(`Не удалось получить список модов: ${String(err)}`);
     });
-    if (tab === "mods") {
-      refreshInstalledMods(config.selected_version);
-      if (modResults.length === 0) {
-        handleSearchMods("", config.selected_version);
-      }
+    if (modResults.length === 0) {
+      handleSearchMods("", config.selected_version);
     }
   }, [config?.selected_version, tab]);
 
   const updateConfig = async (next: LauncherConfig) => {
+    // Не даём старому отложенному сохранению перезаписать более новые настройки.
+    if (saveTimer.current !== null) {
+      window.clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    }
     setConfig(next);
     await invoke("save_config", { config: next });
   };
 
   const updateConfigDebounced = (next: LauncherConfig) => {
     setConfig(next);
-    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
-      invoke("save_config", { config: next });
+      saveTimer.current = null;
+      invoke("save_config", { config: next }).catch((err) => {
+        console.error("Не удалось сохранить настройки WIST:", err);
+        setStatusIsError(true);
+        setStatusMsg(`Не удалось сохранить настройки: ${String(err)}`);
+      });
     }, 300);
   };
 
