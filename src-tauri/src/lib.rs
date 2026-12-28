@@ -17,6 +17,9 @@ use tokio::sync::Semaphore;
 use std::os::windows::process::CommandExt;
 
 const DISCORD_APP_ID: &str = "1586301799336382537";
+const CURRENT_CACHE_REV: u8 = 8;
+const MAX_DOWNLOADS: usize = 12;
+const USER_AGENT: &str = "WIST-Launcher/0.4.0";
 
 #[derive(Clone, Debug)]
 struct DiscordStatus {
@@ -45,12 +48,11 @@ fn update_discord_presence(details: &str, state: &str) {
 }
 
 fn start_discord_worker() {
-    let init = DiscordStatus {
+    let _ = DISCORD_STATE.set(Mutex::new(DiscordStatus {
         details: "В меню WIST Launcher v0.4.0".to_string(),
         state: "Выбирает сборку Fabric".to_string(),
         start_ts: current_unix_ts(),
-    };
-    let _ = DISCORD_STATE.set(Mutex::new(init));
+    }));
 
     std::thread::spawn(|| {
         let mut client: Option<DiscordIpcClient> = None;
@@ -83,6 +85,7 @@ fn start_discord_worker() {
                                     .large_image("wist_logo")
                                     .large_text("WIST Launcher • Ultra-Optimized"),
                             );
+
                         if c.set_activity(payload).is_ok() {
                             last_sent = sig;
                         } else {
@@ -92,6 +95,7 @@ fn start_discord_worker() {
                     }
                 }
             }
+
             std::thread::sleep(Duration::from_secs(5));
         }
     });
@@ -149,9 +153,7 @@ struct LaunchProfileCache {
     classpath_sig: String,
 }
 
-const CURRENT_CACHE_REV: u8 = 7;
-
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 struct ProgressPayload {
     stage: String,
     percent: u8,
@@ -164,12 +166,22 @@ fn get_base_dir() -> PathBuf {
     dir
 }
 
+fn safe_version(version: &str) -> bool {
+    !version.trim().is_empty()
+        && version.len() <= 64
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+}
+
 pub fn generate_offline_uuid(username: &str) -> String {
     let mut hasher = Md5::new();
     hasher.update(format!("OfflinePlayer:{}", username).as_bytes());
     let mut bytes = hasher.finalize();
+
     bytes[6] = (bytes[6] & 0x0f) | 0x30;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         bytes[0], bytes[1], bytes[2], bytes[3],
@@ -183,10 +195,11 @@ pub fn generate_offline_uuid(username: &str) -> String {
 fn detect_java_internal() -> String {
     if let Ok(java_home) = std::env::var("JAVA_HOME") {
         let javaw = Path::new(&java_home).join("bin").join("javaw.exe");
-        if javaw.exists() {
+        if javaw.is_file() {
             return javaw.to_string_lossy().to_string();
         }
     }
+
     let candidates = [
         r"C:\Program Files\Zulu",
         r"C:\Program Files\Eclipse Adoptium",
@@ -195,35 +208,40 @@ fn detect_java_internal() -> String {
         r"C:\Program Files\Microsoft",
         r"C:\Program Files (x86)\Java",
     ];
+
     for base in candidates {
         if let Ok(entries) = fs::read_dir(base) {
             for entry in entries.flatten() {
                 let javaw = entry.path().join("bin").join("javaw.exe");
-                if javaw.exists() {
+                if javaw.is_file() {
                     return javaw.to_string_lossy().to_string();
                 }
             }
         }
     }
+
     String::new()
 }
 
 fn find_javaw_recursive(dir: &Path) -> Option<PathBuf> {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some("javaw.exe") {
-                let path_lower = p.to_string_lossy().to_lowercase();
-                if !path_lower.contains("crac") {
-                    return Some(p);
-                }
-            } else if p.is_dir() {
-                if let Some(found) = find_javaw_recursive(&p) {
-                    return Some(found);
-                }
+    let entries = fs::read_dir(dir).ok()?;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+
+        if path.is_file()
+            && path.file_name().and_then(|n| n.to_str()) == Some("javaw.exe")
+        {
+            if !path.to_string_lossy().to_lowercase().contains("crac") {
+                return Some(path);
+            }
+        } else if path.is_dir() {
+            if let Some(found) = find_javaw_recursive(&path) {
+                return Some(found);
             }
         }
     }
+
     None
 }
 
@@ -243,24 +261,30 @@ async fn ensure_zulu_java(
     emit: &impl Fn(&str, u8),
 ) -> Result<String, String> {
     let major = required_java_major(game_version);
-    let runtime_dir = get_base_dir().join("runtime").join(format!("zulu-{}", major));
+    let runtime_dir = get_base_dir()
+        .join("runtime")
+        .join(format!("zulu-{}", major));
+
     let version_marker = runtime_dir.join(".version");
+    let path_marker = runtime_dir.join(".java-path");
 
-    if let Ok(entries) = fs::read_dir(&runtime_dir) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().to_lowercase().contains("crac") {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
-    }
-
+    // Быстрый путь: используем точный сохранённый путь, не сканируем Java заново.
     let marker_ok = fs::read_to_string(&version_marker)
         .map(|s| s.trim() == major.to_string())
         .unwrap_or(false);
 
     if marker_ok {
-        if let Some(existing) = find_javaw_recursive(&runtime_dir) {
-            return Ok(existing.to_string_lossy().to_string());
+        if let Ok(saved_path) = fs::read_to_string(&path_marker) {
+            let saved = PathBuf::from(saved_path.trim());
+            if saved.is_file() {
+                return Ok(saved.to_string_lossy().to_string());
+            }
+        }
+
+        // Однократное восстановление старого кэша без переустановки Java.
+        if let Some(found) = find_javaw_recursive(&runtime_dir) {
+            let _ = fs::write(&path_marker, found.to_string_lossy().as_bytes());
+            return Ok(found.to_string_lossy().to_string());
         }
     }
 
@@ -268,13 +292,13 @@ async fn ensure_zulu_java(
         &format!("Автозагрузка быстрой Java Azul Zulu {}...", major),
         3,
     );
+
     let _ = fs::remove_dir_all(&runtime_dir);
     fs::create_dir_all(&runtime_dir).map_err(|e| e.to_string())?;
 
-    let azul_host = ["api", "azul", "com"].join(".");
     let api_url = format!(
-        "https://{}/metadata/v1/zulu/packages/?java_version={}&os=windows&arch=x86&hw_bitness=64&ext=zip&bundle_type=jre&javafx_bundled=false&crac_supported=false&release_status=ga&availability_types=CA&page_size=5",
-        azul_host, major
+        "https://api.azul.com/metadata/v1/zulu/packages/?java_version={}&os=windows&arch=x86&hw_bitness=64&ext=zip&bundle_type=jre&javafx_bundled=false&crac_supported=false&release_status=ga&availability_types=CA&page_size=5",
+        major
     );
 
     let pkgs: Value = client
@@ -282,6 +306,8 @@ async fn ensure_zulu_java(
         .send()
         .await
         .map_err(|e| format!("Ошибка запроса Azul API: {}", e))?
+        .error_for_status()
+        .map_err(|e| format!("Ошибка ответа Azul API: {}", e))?
         .json()
         .await
         .map_err(|e| e.to_string())?;
@@ -297,94 +323,92 @@ async fn ensure_zulu_java(
                 .or_else(|| arr.first())
         })
         .and_then(|item| item["download_url"].as_str())
-        .ok_or_else(|| format!("Не найдена стабильная сборка Azul Zulu {}", major))?;
+        .ok_or_else(|| format!("Не найдена стабильная сборка Azul Zulu {}", major))?
+        .to_string();
 
-    let resp = client
-        .get(download_url)
+    let response = client
+        .get(&download_url)
         .send()
         .await
-        .map_err(|e| format!("Ошибка скачивания Azul Zulu: {}", e))?;
+        .map_err(|e| format!("Ошибка скачивания Azul Zulu: {}", e))?
+        .error_for_status()
+        .map_err(|e| format!("Ошибка ответа при загрузке Java: {}", e))?;
 
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {} при загрузке Azul Zulu", resp.status()));
-    }
-
-    let zip_bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let zip_bytes = response.bytes().await.map_err(|e| e.to_string())?;
     emit(&format!("Распаковка Azul Zulu {}...", major), 4);
 
-    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| e.to_string())?;
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| e.to_string())?;
+
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+
         let outpath = match file.enclosed_name() {
             Some(path) => runtime_dir.join(path),
             None => continue,
         };
+
         if file.name().ends_with('/') {
-            fs::create_dir_all(&outpath)
-                .map_err(|e| format!("Не удалось создать папку Java {}: {}", outpath.display(), e))?;
+            fs::create_dir_all(&outpath).map_err(|e| e.to_string())?;
         } else {
             if let Some(parent) = outpath.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Не удалось создать папку Java {}: {}", parent.display(), e))?;
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let mut outfile = fs::File::create(&outpath)
-                .map_err(|e| format!("Не удалось создать файл Java {}: {}", outpath.display(), e))?;
-            std::io::copy(&mut file, &mut outfile)
-                .map_err(|e| format!("Не удалось распаковать Java {}: {}", outpath.display(), e))?;
+
+            let mut output = fs::File::create(&outpath).map_err(|e| e.to_string())?;
+            std::io::copy(&mut file, &mut output).map_err(|e| e.to_string())?;
         }
     }
 
     let found = find_javaw_recursive(&runtime_dir)
-        .map(|p| p.to_string_lossy().to_string())
         .ok_or_else(|| "javaw.exe не найден после распаковки Azul Zulu".to_string())?;
-    fs::write(&version_marker, major.to_string())
-        .map_err(|e| format!("Не удалось сохранить маркер версии Java: {}", e))?;
-    Ok(found)
+
+    fs::write(&version_marker, major.to_string()).map_err(|e| e.to_string())?;
+    fs::write(&path_marker, found.to_string_lossy().as_bytes())
+        .map_err(|e| e.to_string())?;
+
+    Ok(found.to_string_lossy().to_string())
+}
+
+fn default_config() -> LauncherConfig {
+    let username = "WIST_Player".to_string();
+
+    LauncherConfig {
+        accounts: vec![Account {
+            username: username.clone(),
+            uuid: generate_offline_uuid(&username),
+        }],
+        active_username: username,
+        selected_version: "1.21.4".to_string(),
+        ram_mb: 4096,
+        java_path: detect_java_internal(),
+        auto_java: true,
+        high_priority: true,
+        close_on_launch: false,
+        last_server: String::new(),
+    }
 }
 
 #[tauri::command]
 fn load_config() -> LauncherConfig {
     let cfg_path = get_base_dir().join("config.json");
-    let cfg = if let Ok(data) = fs::read_to_string(&cfg_path) {
-        serde_json::from_str::<LauncherConfig>(&data).unwrap_or_else(|_| {
-            let default_user = "WIST_Player".to_string();
-            LauncherConfig {
-                accounts: vec![Account {
-                    username: default_user.clone(),
-                    uuid: generate_offline_uuid(&default_user),
-                }],
-                active_username: default_user,
-                selected_version: "1.21.4".to_string(),
-                ram_mb: 4096,
-                java_path: detect_java_internal(),
-                auto_java: true,
-                high_priority: true,
-                close_on_launch: false,
-                last_server: String::new(),
-            }
-        })
-    } else {
-        let default_user = "WIST_Player".to_string();
-        LauncherConfig {
-            accounts: vec![Account {
-                username: default_user.clone(),
-                uuid: generate_offline_uuid(&default_user),
-            }],
-            active_username: default_user,
-            selected_version: "1.21.4".to_string(),
-            ram_mb: 4096,
-            java_path: detect_java_internal(),
-            auto_java: true,
-            high_priority: true,
-            close_on_launch: false,
-            last_server: String::new(),
-        }
-    };
+
+    let mut cfg = fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|data| serde_json::from_str::<LauncherConfig>(&data).ok())
+        .unwrap_or_else(default_config);
+
+    if cfg.accounts.is_empty() {
+        cfg.accounts = default_config().accounts;
+    }
+
+    if cfg.active_username.trim().is_empty() {
+        cfg.active_username = cfg.accounts[0].username.clone();
+    }
+
+    cfg.ram_mb = cfg.ram_mb.clamp(1024, 32768);
+
     let _ = save_config(cfg.clone());
-
-    // Java is prepared by launch_minecraft only. This avoids two installers writing
-    // to the same runtime directory when the user presses Play during preload.
-
     cfg
 }
 
@@ -392,12 +416,21 @@ fn load_config() -> LauncherConfig {
 fn save_config(config: LauncherConfig) -> Result<(), String> {
     let cfg_path = get_base_dir().join("config.json");
     let json = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    fs::write(cfg_path, json).map_err(|e| e.to_string())
+
+    let temp_path = cfg_path.with_extension("json.part");
+    fs::write(&temp_path, json).map_err(|e| e.to_string())?;
+
+    if cfg_path.exists() {
+        fs::remove_file(&cfg_path).map_err(|e| e.to_string())?;
+    }
+
+    fs::rename(&temp_path, &cfg_path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn create_offline_account(username: String) -> Account {
     let clean = username.trim().to_string();
+
     Account {
         uuid: generate_offline_uuid(&clean),
         username: clean,
@@ -411,86 +444,119 @@ fn auto_detect_java() -> String {
 
 #[tauri::command]
 fn open_mods_folder(game_version: String) -> Result<(), String> {
+    if !safe_version(&game_version) {
+        return Err("Некорректная версия Minecraft".to_string());
+    }
+
     let dir = get_base_dir()
         .join("instances")
         .join(&game_version)
         .join("mods");
+
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
     #[cfg(target_os = "windows")]
-    {
-        Command::new("explorer")
-            .arg(dir)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
+    Command::new("explorer")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
     Ok(())
 }
 
 #[tauri::command]
 fn open_instance_folder(game_version: String) -> Result<(), String> {
+    if !safe_version(&game_version) {
+        return Err("Некорректная версия Minecraft".to_string());
+    }
+
     let dir = get_base_dir().join("instances").join(&game_version);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
     #[cfg(target_os = "windows")]
-    {
-        Command::new("explorer")
-            .arg(dir)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
+    Command::new("explorer")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
     Ok(())
 }
 
 #[tauri::command]
 fn get_last_visited_server(game_version: String, fallback: String) -> String {
+    if !safe_version(&game_version) {
+        return fallback;
+    }
+
     let servers_dat = get_base_dir()
         .join("instances")
         .join(&game_version)
         .join("servers.dat");
+
     if let Ok(bytes) = fs::read(&servers_dat) {
         let needle = b"\x08\x00\x02ip";
-        let mut last_found: Option<String> = None;
+        let mut last_found = None;
         let mut idx = 0;
+
         while idx + needle.len() + 2 <= bytes.len() {
             if &bytes[idx..idx + needle.len()] == needle {
                 let len_pos = idx + needle.len();
-                let str_len = u16::from_be_bytes([bytes[len_pos], bytes[len_pos + 1]]) as usize;
-                let str_start = len_pos + 2;
-                if str_start + str_len <= bytes.len() {
-                    if let Ok(ip_str) = std::str::from_utf8(&bytes[str_start..str_start + str_len]) {
-                        let clean = ip_str.trim();
+                let str_len =
+                    u16::from_be_bytes([bytes[len_pos], bytes[len_pos + 1]]) as usize;
+                let start = len_pos + 2;
+
+                if start + str_len <= bytes.len() {
+                    if let Ok(value) = std::str::from_utf8(&bytes[start..start + str_len]) {
+                        let clean = value.trim();
                         if !clean.is_empty() {
                             last_found = Some(clean.to_string());
                         }
                     }
                 }
-                idx = str_start + str_len;
+
+                idx = start.saturating_add(str_len);
             } else {
                 idx += 1;
             }
         }
-        if let Some(ip) = last_found {
-            return ip;
+
+        if let Some(server) = last_found {
+            return server;
         }
     }
+
     fallback
 }
 
 #[tauri::command]
 fn clear_version_cache(game_version: String) -> Result<(), String> {
+    if !safe_version(&game_version) {
+        return Err("Некорректная версия Minecraft".to_string());
+    }
+
     let cache_file = get_base_dir()
         .join("versions")
         .join(&game_version)
         .join("launch_cache.json");
+
     if cache_file.exists() {
         fs::remove_file(cache_file).map_err(|e| e.to_string())?;
     }
+
     Ok(())
 }
 
 #[tauri::command]
-async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec<ModrinthHit>, String> {
+async fn search_modrinth_mods(
+    query: String,
+    game_version: String,
+) -> Result<Vec<ModrinthHit>, String> {
+    if !safe_version(&game_version) {
+        return Err("Некорректная версия Minecraft".to_string());
+    }
+
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.4.0")
+        .user_agent(USER_AGENT)
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -498,11 +564,11 @@ async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec
         "[[\"categories:fabric\"],[\"versions:{}\"],[\"project_type:mod\"]]",
         game_version
     );
-    let modrinth_host = ["api", "modrinth", "com"].join(".");
-    let url = format!("https://{}/v2/search", modrinth_host);
 
-    let resp: Value = client
-        .get(&url)
+    let url = "https://api.modrinth.com/v2/search";
+
+    let response: Value = client
+        .get(url)
         .query(&[
             ("query", query.trim()),
             ("facets", facets.as_str()),
@@ -512,112 +578,148 @@ async fn search_modrinth_mods(query: String, game_version: String) -> Result<Vec
         .send()
         .await
         .map_err(|e| format!("Ошибка поиска Modrinth: {}", e))?
+        .error_for_status()
+        .map_err(|e| e.to_string())?
         .json()
         .await
         .map_err(|e| e.to_string())?;
 
     let mut results = Vec::new();
-    if let Some(hits) = resp["hits"].as_array() {
-        for h in hits {
+
+    if let Some(hits) = response["hits"].as_array() {
+        for hit in hits {
             results.push(ModrinthHit {
-                project_id: h["project_id"].as_str().unwrap_or("").to_string(),
-                slug: h["slug"].as_str().unwrap_or("").to_string(),
-                title: h["title"].as_str().unwrap_or("Unknown").to_string(),
-                description: h["description"].as_str().unwrap_or("").to_string(),
-                icon_url: h["icon_url"].as_str().map(|s| s.to_string()),
-                downloads: h["downloads"].as_u64().unwrap_or(0),
+                project_id: hit["project_id"].as_str().unwrap_or("").to_string(),
+                slug: hit["slug"].as_str().unwrap_or("").to_string(),
+                title: hit["title"].as_str().unwrap_or("Unknown").to_string(),
+                description: hit["description"].as_str().unwrap_or("").to_string(),
+                icon_url: hit["icon_url"].as_str().map(str::to_string),
+                downloads: hit["downloads"].as_u64().unwrap_or(0),
             });
         }
     }
+
     Ok(results)
 }
 
 #[tauri::command]
-async fn install_modrinth_mod(project_id: String, game_version: String) -> Result<String, String> {
+async fn install_modrinth_mod(
+    project_id: String,
+    game_version: String,
+) -> Result<String, String> {
+    if !safe_version(&game_version)
+        || project_id.is_empty()
+        || !project_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("Некорректный ID мода или версия игры".to_string());
+    }
+
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.4.0")
+        .user_agent(USER_AGENT)
         .build()
         .map_err(|e| e.to_string())?;
 
-    let modrinth_host = ["api", "modrinth", "com"].join(".");
-    let url = format!("https://{}/v2/project/{}/version", modrinth_host, project_id);
-
-    let loaders_param = "[\"fabric\"]";
-    let versions_param = format!("[\"{}\"]", game_version);
+    let url = format!(
+        "https://api.modrinth.com/v2/project/{}/version",
+        project_id
+    );
 
     let versions: Value = client
         .get(&url)
         .query(&[
-            ("loaders", loaders_param),
-            ("game_versions", versions_param.as_str()),
+            ("loaders", "[\"fabric\"]"),
+            ("game_versions", &format!("[\"{}\"]", game_version)),
         ])
         .send()
         .await
         .map_err(|e| format!("Ошибка получения версий мода: {}", e))?
+        .error_for_status()
+        .map_err(|e| e.to_string())?
         .json()
         .await
         .map_err(|e| e.to_string())?;
 
-    let first_ver = versions
+    let first = versions
         .as_array()
         .and_then(|arr| arr.first())
         .ok_or_else(|| format!("Нет совместимой версии мода под Fabric {}", game_version))?;
 
-    let files = first_ver["files"]
+    let files = first["files"]
         .as_array()
         .ok_or("У мода не найдены файлы для скачивания")?;
 
-    let primary_file = files
+    let primary = files
         .iter()
         .find(|f| f["primary"].as_bool() == Some(true))
         .or_else(|| files.first())
         .ok_or("Файл .jar не найден")?;
 
-    let file_url = primary_file["url"]
+    let file_url = primary["url"]
         .as_str()
         .ok_or("Пустая ссылка на скачивание")?;
-    let filename = primary_file["filename"]
+
+    let filename = primary["filename"]
         .as_str()
         .unwrap_or("mod.jar")
         .to_string();
+
+    if filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || !filename.ends_with(".jar")
+    {
+        return Err("Modrinth вернул некорректное имя файла".to_string());
+    }
 
     let mods_dir = get_base_dir()
         .join("instances")
         .join(&game_version)
         .join("mods");
+
     fs::create_dir_all(&mods_dir).map_err(|e| e.to_string())?;
 
-    let target_path = mods_dir.join(&filename);
-    let resp = client
+    let target = mods_dir.join(&filename);
+    let response = client
         .get(file_url)
         .send()
         .await
-        .map_err(|e| format!("Ошибка скачивания {}: {}", filename, e))?;
+        .map_err(|e| format!("Ошибка скачивания {}: {}", filename, e))?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
 
-    if !resp.status().is_success() {
-        return Err(format!(
-            "HTTP {} при скачивании {}",
-            resp.status(),
-            filename
-        ));
-    }
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
 
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
     if bytes.len() < 64 {
         return Err(format!("Файл {} слишком мал, вероятно ошибка", filename));
     }
-    fs::write(&target_path, &bytes).map_err(|e| e.to_string())?;
+
+    let temp = target.with_extension("jar.part");
+    fs::write(&temp, &bytes).map_err(|e| e.to_string())?;
+
+    if target.exists() {
+        fs::remove_file(&target).map_err(|e| e.to_string())?;
+    }
+
+    fs::rename(&temp, &target).map_err(|e| e.to_string())?;
 
     Ok(filename)
 }
 
 #[tauri::command]
 fn list_installed_mods(game_version: String) -> Vec<String> {
+    if !safe_version(&game_version) {
+        return Vec::new();
+    }
+
     let mods_dir = get_base_dir()
         .join("instances")
         .join(&game_version)
         .join("mods");
+
     let mut list = Vec::new();
+
     if let Ok(entries) = fs::read_dir(mods_dir) {
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str() {
@@ -627,28 +729,55 @@ fn list_installed_mods(game_version: String) -> Vec<String> {
             }
         }
     }
+
     list.sort();
     list
 }
 
 #[tauri::command]
 fn delete_installed_mod(game_version: String, filename: String) -> Result<(), String> {
-    if filename.contains('/')
+    if !safe_version(&game_version)
+        || filename.contains('/')
         || filename.contains('\\')
         || filename.contains("..")
         || !filename.ends_with(".jar")
     {
         return Err("Недопустимое имя файла".to_string());
     }
+
     let target = get_base_dir()
         .join("instances")
         .join(&game_version)
         .join("mods")
         .join(&filename);
+
     if target.exists() {
         fs::remove_file(target).map_err(|e| e.to_string())?;
     }
+
     Ok(())
+}
+
+fn sha1_file(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("Не удалось открыть {}: {}", path.display(), e))?;
+
+    let mut hasher = Sha1::new();
+    let mut buffer = [0u8; 64 * 1024];
+
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|e| format!("Ошибка чтения {}: {}", path.display(), e))?;
+
+        if count == 0 {
+            break;
+        }
+
+        hasher.update(&buffer[..count]);
+    }
+
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 async fn download_if_missing_sha1(
@@ -657,38 +786,45 @@ async fn download_if_missing_sha1(
     path: &Path,
     expected_sha1: Option<&str>,
 ) -> Result<(), String> {
-    if path.exists() {
-        if let Some(expected) = expected_sha1 {
-            if let Ok(bytes) = fs::read(path) {
-                let mut hasher = Sha1::new();
-                hasher.update(&bytes);
-                let actual = format!("{:x}", hasher.finalize());
-                if actual.eq_ignore_ascii_case(expected) {
+    if path.is_file() {
+        let valid_size = fs::metadata(path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+
+        if valid_size {
+            if let Some(expected) = expected_sha1 {
+                if sha1_file(path)
+                    .map(|actual| actual.eq_ignore_ascii_case(expected))
+                    .unwrap_or(false)
+                {
                     return Ok(());
                 }
+            } else {
+                return Ok(());
             }
-            let _ = fs::remove_file(path);
-        } else if fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
-            return Ok(());
-        } else {
-            let _ = fs::remove_file(path);
         }
+
+        let _ = fs::remove_file(path);
     }
 
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку {}: {}", parent.display(), e))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать папку {}: {}", parent.display(), e))?;
     }
 
     let response = client
         .get(url)
         .send()
         .await
-        .map_err(|e| format!("Ошибка сети {}: {}", url, e))?;
-    if !response.status().is_success() {
-        return Err(format!("HTTP {} при загрузке {}", response.status(), url));
-    }
+        .map_err(|e| format!("Ошибка сети {}: {}", url, e))?
+        .error_for_status()
+        .map_err(|e| format!("Ошибка HTTP при загрузке {}: {}", url, e))?;
 
-    let bytes = response.bytes().await.map_err(|e| format!("Ошибка чтения загрузки {}: {}", url, e))?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| format!("Ошибка чтения загрузки {}: {}", url, e))?;
+
     if bytes.is_empty() {
         return Err(format!("Сервер вернул пустой файл: {}", url));
     }
@@ -697,88 +833,118 @@ async fn download_if_missing_sha1(
         let mut hasher = Sha1::new();
         hasher.update(&bytes);
         let actual = format!("{:x}", hasher.finalize());
+
         if !actual.eq_ignore_ascii_case(expected) {
-            return Err(format!("SHA-1 не совпадает для {}: ожидался {}, получен {}", path.display(), expected, actual));
+            return Err(format!(
+                "SHA-1 не совпадает для {}: ожидался {}, получен {}",
+                path.display(),
+                expected,
+                actual
+            ));
         }
     }
 
-    // Write beside the destination, then rename: interrupted downloads never
-    // leave a truncated file that the next launch could mistake for a complete one.
-    let file_name = path.file_name()
-        .ok_or_else(|| format!("Некорректный путь для загрузки: {}", path.display()))?;
-    let mut temp_name = file_name.to_os_string();
-    temp_name.push(".part");
+    let mut temp_name = path
+        .file_name()
+        .ok_or_else(|| format!("Некорректный путь: {}", path.display()))?
+        .to_os_string();
+
+    temp_name.push(format!(".{}.part", std::process::id()));
+
     let temp_path = path.with_file_name(temp_name);
-    let _ = fs::remove_file(&temp_path);
+
     fs::write(&temp_path, &bytes)
-        .map_err(|e| format!("Не удалось записать временный файл {}: {}", temp_path.display(), e))?;
+        .map_err(|e| format!("Не удалось записать {}: {}", temp_path.display(), e))?;
 
     if path.exists() {
-        fs::remove_file(path).map_err(|e| format!("Не удалось заменить {}: {}", path.display(), e))?;
+        fs::remove_file(path).map_err(|e| e.to_string())?;
     }
-    if let Err(error) = fs::rename(&temp_path, path) {
+
+    fs::rename(&temp_path, path).map_err(|e| {
         let _ = fs::remove_file(&temp_path);
-        return Err(format!("Не удалось завершить загрузку {}: {}", path.display(), error));
-    }
+        format!("Не удалось завершить загрузку {}: {}", path.display(), e)
+    })?;
+
     Ok(())
 }
 
 fn maven_to_path(coords: &str) -> Option<String> {
     let parts: Vec<&str> = coords.split(':').collect();
+
     if parts.len() < 3 {
         return None;
     }
+
     let group = parts[0].replace('.', "/");
     let artifact = parts[1];
     let version = parts[2];
-    let (classifier, ext) = if let Some(c) = parts.get(3) {
-        if let Some((cl, ex)) = c.split_once('@') {
-            (format!("-{}", cl), ex.to_string())
+
+    let (classifier, extension) = if let Some(value) = parts.get(3) {
+        if let Some((classifier, ext)) = value.split_once('@') {
+            (format!("-{}", classifier), ext.to_string())
         } else {
-            (format!("-{}", c), "jar".to_string())
+            (format!("-{}", value), "jar".to_string())
         }
     } else {
         (String::new(), "jar".to_string())
     };
+
     Some(format!(
         "{}/{}/{}/{}-{}{}.{}",
-        group, artifact, version, artifact, version, classifier, ext
+        group, artifact, version, artifact, version, classifier, extension
     ))
 }
 
-fn is_windows_x64_artifact(path_str: &str) -> bool {
-    let lower = path_str.to_lowercase();
+fn is_windows_x64_artifact(path: &str) -> bool {
+    let lower = path.to_lowercase();
+
     if lower.contains("arm64") || lower.contains("aarch64") {
         return false;
     }
-    if lower.contains("natives-linux") || lower.contains("natives-macos") || lower.contains("natives-osx") {
+
+    if lower.contains("natives-linux")
+        || lower.contains("natives-macos")
+        || lower.contains("natives-osx")
+    {
         return false;
     }
+
     if lower.contains("natives-windows-x86") && !lower.contains("x86_64") {
         return false;
     }
+
     true
 }
 
 fn classpath_signature(paths: &[String]) -> String {
     let mut hasher = Md5::new();
-    for p in paths {
-        hasher.update(p.as_bytes());
-        if let Ok(meta) = fs::metadata(p) {
-            if let Ok(modified) = meta.modified() {
-                if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
-                    hasher.update(dur.as_secs().to_le_bytes());
+
+    for value in paths {
+        hasher.update(value.as_bytes());
+
+        if let Ok(metadata) = fs::metadata(value) {
+            hasher.update(metadata.len().to_le_bytes());
+
+            if let Ok(modified) = metadata.modified() {
+                if let Ok(duration) = modified.duration_since(UNIX_EPOCH) {
+                    hasher.update(duration.as_secs().to_le_bytes());
+                    hasher.update(duration.subsec_nanos().to_le_bytes());
                 }
             }
-            hasher.update(meta.len().to_le_bytes());
+        } else {
+            hasher.update(b"MISSING");
         }
     }
+
     format!("{:x}", hasher.finalize())
 }
 
-fn is_valid_server(s: &str) -> bool {
-    s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ':' || c == '-' || c == '_')
+fn is_valid_server(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == ':' || c == '-' || c == '_')
 }
 
 async fn fetch_json_cached(
@@ -787,33 +953,54 @@ async fn fetch_json_cached(
     cache_path: &Path,
     ttl_secs: u64,
 ) -> Result<Value, String> {
+    let cached = fs::read_to_string(cache_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+
     let fresh = fs::metadata(cache_path)
         .and_then(|m| m.modified())
-        .map(|t| t.elapsed().unwrap_or_default().as_secs() < ttl_secs)
+        .map(|modified| modified.elapsed().unwrap_or_default().as_secs() < ttl_secs)
         .unwrap_or(false);
+
     if fresh {
-        if let Ok(data) = fs::read_to_string(cache_path) {
-            if let Ok(v) = serde_json::from_str::<Value>(&data) {
-                return Ok(v);
+        if let Some(value) = cached.clone() {
+            return Ok(value);
+        }
+    }
+
+    let response = client.get(url).send().await;
+
+    let result = match response {
+        Ok(response) if response.status().is_success() => {
+            response.json::<Value>().await.map_err(|e| e.to_string())
+        }
+        Ok(response) => Err(format!("HTTP {} при загрузке {}", response.status(), url)),
+        Err(error) => Err(format!("Ошибка сети {}: {}", url, error)),
+    };
+
+    match result {
+        Ok(value) => {
+            if let Some(parent) = cache_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+
+            if let Ok(serialized) = serde_json::to_vec(&value) {
+                let temp = cache_path.with_extension("json.part");
+                if fs::write(&temp, serialized).is_ok() {
+                    let _ = fs::rename(&temp, cache_path);
+                }
+            }
+
+            Ok(value)
+        }
+        Err(error) => {
+            if let Some(value) = cached {
+                Ok(value)
+            } else {
+                Err(error)
             }
         }
     }
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка сети {}: {}", url, e))?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {} при загрузке {}", resp.status(), url));
-    }
-    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-    if let Some(parent) = cache_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(s) = serde_json::to_string(&v) {
-        let _ = fs::write(cache_path, s);
-    }
-    Ok(v)
 }
 #[tauri::command]
 async fn launch_minecraft(
@@ -821,7 +1008,12 @@ async fn launch_minecraft(
     mut config: LauncherConfig,
     server_address: Option<String>,
 ) -> Result<String, String> {
-    let game_version = config.selected_version.clone();
+    let game_version = config.selected_version.trim().to_string();
+
+    if !safe_version(&game_version) {
+        return Err("Некорректная версия Minecraft".to_string());
+    }
+
     let base_dir = get_base_dir();
     let libs_dir = base_dir.join("libraries");
     let assets_dir = base_dir.join("assets");
@@ -833,25 +1025,34 @@ async fn launch_minecraft(
     let logs_dir = instance_dir.join("logs");
     let meta_cache_dir = base_dir.join("cache");
 
-    fs::create_dir_all(&libs_dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(assets_dir.join("indexes")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(assets_dir.join("objects")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&versions_dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(instance_dir.join("mods")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(instance_dir.join("resourcepacks")).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&natives_dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&core_dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
-    fs::create_dir_all(&meta_cache_dir).map_err(|e| e.to_string())?;
+    for dir in [
+        libs_dir.as_path(),
+        assets_dir.join("indexes").as_path(),
+        assets_dir.join("objects").as_path(),
+        versions_dir.as_path(),
+        instance_dir.join("mods").as_path(),
+        instance_dir.join("resourcepacks").as_path(),
+        natives_dir.as_path(),
+        core_dir.as_path(),
+        logs_dir.as_path(),
+        meta_cache_dir.as_path(),
+    ] {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("Не удалось создать {}: {}", dir.display(), e))?;
+    }
+
+    config.ram_mb = config.ram_mb.clamp(1024, 32768);
 
     let emit_lock = Arc::new(Mutex::new(std::time::Instant::now()));
     let emit = |stage: &str, percent: u8| {
-        let mut last = emit_lock.lock().unwrap();
-        if percent < 100 && last.elapsed() < Duration::from_millis(120) {
-            return;
+        if let Ok(mut last) = emit_lock.lock() {
+            if percent < 100 && last.elapsed() < Duration::from_millis(120) {
+                return;
+            }
+
+            *last = std::time::Instant::now();
         }
-        *last = std::time::Instant::now();
-        drop(last);
+
         let _ = app.emit(
             "launch-progress",
             ProgressPayload {
@@ -862,36 +1063,79 @@ async fn launch_minecraft(
     };
 
     let client = reqwest::Client::builder()
-        .user_agent("WIST-Launcher/0.4.0")
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .pool_idle_timeout(Duration::from_secs(90))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let mut cached_ok: Option<LaunchProfileCache> = None;
-    if let Ok(cached_str) = fs::read_to_string(&cache_file) {
-        if let Ok(parsed) = serde_json::from_str::<LaunchProfileCache>(&cached_str) {
-            let sig = classpath_signature(&parsed.classpath);
-            if parsed.cache_rev == CURRENT_CACHE_REV
-                && parsed.game_version == game_version
-                && parsed.classpath_sig == sig
-                && parsed.classpath.iter().all(|p| Path::new(p).exists())
+    // Java проверяется отдельно от профиля Minecraft.
+    // При повторном запуске путь берётся из .java-path без обхода папок.
+    let java_bin = if config.auto_java || config.java_path.trim().is_empty() {
+        ensure_zulu_java(&client, &game_version, &emit).await?
+    } else {
+        let custom_java = PathBuf::from(config.java_path.trim());
+
+        if !custom_java.is_file() {
+            return Err(format!(
+                "Указанный Java-файл не найден: {}",
+                custom_java.display()
+            ));
+        }
+
+        custom_java.to_string_lossy().to_string()
+    };
+
+    emit("Проверка кэша WIST...", 8);
+
+    let mut cached_profile: Option<LaunchProfileCache> = None;
+
+    if let Ok(text) = fs::read_to_string(&cache_file) {
+        if let Ok(profile) = serde_json::from_str::<LaunchProfileCache>(&text) {
+            let classpath_ok = !profile.classpath.is_empty()
+                && profile.classpath.iter().all(|p| Path::new(p).is_file());
+
+            let signature_ok = profile.classpath_sig == classpath_signature(&profile.classpath);
+
+            let index_path = assets_dir
+                .join("indexes")
+                .join(format!("{}.json", profile.asset_index_id));
+
+            let natives_ok = natives_dir.join(".extracted").is_file()
+                && fs::read_dir(&natives_dir)
+                    .map(|entries| {
+                        entries.flatten().any(|entry| {
+                            entry
+                                .path()
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .map(|ext| ext.eq_ignore_ascii_case("dll"))
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+
+            if profile.cache_rev == CURRENT_CACHE_REV
+                && profile.game_version == game_version
+                && classpath_ok
+                && signature_ok
+                && index_path.is_file()
+                && natives_ok
             {
-                cached_ok = Some(parsed);
+                cached_profile = Some(profile);
             }
         }
     }
 
-    let java_bin = if config.auto_java || config.java_path.trim().is_empty() {
-        ensure_zulu_java(&client, &game_version, &emit).await?
-    } else {
-        config.java_path.clone()
-    };
-
-    let profile_cache = match cached_ok {
-        Some(c) => {
-            emit("Мгновенный старт из кэша WIST...", 95);
-            c
+    let profile = match cached_profile {
+        Some(profile) => {
+            emit("Кэш WIST проверен — быстрый запуск...", 94);
+            profile
         }
         None => {
+            emit("Подготовка Minecraft и Fabric...", 10);
+
             build_and_cache_profile(
                 &client,
                 &game_version,
@@ -907,70 +1151,159 @@ async fn launch_minecraft(
         }
     };
 
-    emit("Запуск Minecraft с ультра-оптимизацией...", 98);
+    // Проверяем наличие индекса и объектов ассетов.
+    // Существующие объекты повторно не скачиваем и не хешируем.
+    let index_path = assets_dir
+        .join("indexes")
+        .join(format!("{}.json", profile.asset_index_id));
 
-    let active_acc = config
+    if !index_path.is_file() {
+        return Err("Индекс ресурсов Minecraft отсутствует. Очисти кэш версии и запусти снова.".to_string());
+    }
+
+    let index: Value = serde_json::from_slice(
+        &fs::read(&index_path).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("Повреждён индекс ресурсов: {}", e))?;
+
+    let mut missing_assets = Vec::new();
+
+    if let Some(objects) = index["objects"].as_object() {
+        for object in objects.values() {
+            let hash = match object["hash"].as_str() {
+                Some(hash) if hash.len() == 40 && hash.is_ascii() => hash,
+                _ => continue,
+            };
+
+            let prefix = &hash[..2];
+            let path = assets_dir.join("objects").join(prefix).join(hash);
+
+            if !path.is_file() {
+                missing_assets.push(hash.to_string());
+            }
+        }
+    }
+
+    if !missing_assets.is_empty() {
+        emit(
+            &format!("Восстановление отсутствующих ресурсов: {}...", missing_assets.len()),
+            96,
+        );
+
+        let resource_base = "https://resources.download.minecraft.net/";
+        let sem = Arc::new(Semaphore::new(MAX_DOWNLOADS));
+        let mut tasks = Vec::new();
+
+        for hash in missing_assets {
+            let prefix = hash[..2].to_string();
+            let target = assets_dir
+                .join("objects")
+                .join(&prefix)
+                .join(&hash);
+
+            let url = format!("{}{}/{}", resource_base, prefix, hash);
+            let cli = client.clone();
+            let semaphore = sem.clone();
+            let expected = hash.clone();
+
+            let permit = semaphore
+                .acquire_owned()
+                .await
+                .map_err(|e| e.to_string())?;
+
+            tasks.push(tokio::spawn(async move {
+                let result = download_if_missing_sha1(
+                    &cli,
+                    &url,
+                    &target,
+                    Some(&expected),
+                )
+                .await;
+
+                drop(permit);
+                result
+            }));
+        }
+
+        for task in tasks {
+            task.await
+                .map_err(|e| format!("Ошибка задачи восстановления ресурсов: {}", e))??;
+        }
+    }
+
+    emit("Подготовка параметров Java...", 97);
+
+    let active_account = config
         .accounts
         .iter()
-        .find(|a| a.username == config.active_username)
+        .find(|account| account.username == config.active_username)
         .cloned()
         .unwrap_or_else(|| Account {
             username: config.active_username.clone(),
             uuid: generate_offline_uuid(&config.active_username),
         });
 
-    let cp_joined = profile_cache.classpath.join(";");
-    let mut cmd = Command::new(&java_bin);
-    cmd.current_dir(&instance_dir)
-        .env("CLASSPATH", &cp_joined)
-        .arg(format!("-Xmx{}M", config.ram_mb))
-        .arg(format!("-Xms{}M", (config.ram_mb * 3 / 4).max(512)))
+    if active_account.username.trim().is_empty() {
+        return Err("Имя игрока не может быть пустым".to_string());
+    }
+
+    let classpath = profile.classpath.join(";");
+
+    // Не используем агрессивные экспериментальные G1-флаги:
+    // стандартные настройки G1GC стабильнее на разных компьютерах.
+    let max_ram = config.ram_mb.clamp(1024, 32768);
+    let min_ram = (max_ram / 4).clamp(512, 2048).min(max_ram);
+
+    let mut command = Command::new(&java_bin);
+
+    command
+        .current_dir(&instance_dir)
+        .env("CLASSPATH", &classpath)
+        .arg(format!("-Xmx{}M", max_ram))
+        .arg(format!("-Xms{}M", min_ram))
         .arg("-XX:+UseG1GC")
-        .arg("-XX:MaxGCPauseMillis=20")
         .arg("-XX:+ParallelRefProcEnabled")
         .arg("-XX:+UseStringDeduplication")
-        .arg("-XX:+DisableExplicitGC")
-        .arg("-XX:+UnlockExperimentalVMOptions")
-        .arg("-XX:G1NewSizePercent=30")
-        .arg("-XX:G1MaxNewSizePercent=40")
-        .arg("-XX:G1HeapRegionSize=8M")
-        .arg("-XX:G1ReservePercent=20")
-        .arg("-XX:G1HeapWastePercent=5")
-        .arg("-XX:G1MixedGCCountTarget=4")
-        .arg("-XX:InitiatingHeapOccupancyPercent=15")
-        .arg("-XX:G1MixedGCLiveThresholdPercent=90")
-        .arg("-XX:G1RSetUpdatingPauseTimePercent=5")
-        .arg("-XX:SurvivorRatio=32")
-        .arg("-XX:+PerfDisableSharedMem")
-        .arg("-XX:MaxTenuringThreshold=1")
-        .arg("-XX:MaxDirectMemorySize=1024M")
-        .arg("-Dorg.lwjgl.util.NoChecks=true")
         .arg("-Djava.net.preferIPv4Stack=true")
         .arg("-Djava.net.preferIPv4Addresses=true")
         .arg("-Dnetworkaddress.cache.ttl=30")
-        .arg("-Dlog4j2.formatMsgNoLookups=true")
-        .arg(format!("-Djava.library.path={}", natives_dir.to_string_lossy()))
+        .arg("-Djava.library.path")
+        .arg(natives_dir.to_string_lossy().to_string())
         .arg("-Dminecraft.launcher.brand=WIST-Launcher")
         .arg("-Dminecraft.launcher.version=0.4.0");
 
-    let wist_core_jar = core_dir.join(format!("wist-core-{}.jar", game_version));
-    let wist_core_universal = core_dir.join("wist-core.jar");
-    if wist_core_jar.exists() {
-        cmd.arg(format!("-Dfabric.addMods={}", wist_core_jar.to_string_lossy()));
-    } else if wist_core_universal.exists() {
-        cmd.arg(format!("-Dfabric.addMods={}", wist_core_universal.to_string_lossy()));
+    // Java 25 требует разрешения на native access для некоторых библиотек.
+    if required_java_major(&game_version) >= 25 {
+        command.arg("--enable-native-access=ALL-UNNAMED");
     }
 
-    for extra in &profile_cache.extra_jvm_args {
-        let trimmed = extra.trim();
-        if trimmed.starts_with("-DFabricMcEmu=") {
-            cmd.arg("-DFabricMcEmu=net.minecraft.client.main.Main");
+    let wist_core_versioned = core_dir.join(format!("wist-core-{}.jar", game_version));
+    let wist_core_universal = core_dir.join("wist-core.jar");
+
+    if wist_core_versioned.is_file() {
+        command.arg(format!(
+            "-Dfabric.addMods={}",
+            wist_core_versioned.to_string_lossy()
+        ));
+    } else if wist_core_universal.is_file() {
+        command.arg(format!(
+            "-Dfabric.addMods={}",
+            wist_core_universal.to_string_lossy()
+        ));
+    }
+
+    for extra in &profile.extra_jvm_args {
+        let value = extra.trim();
+
+        if value.starts_with("-DFabricMcEmu=") {
+            command.arg("-DFabricMcEmu=net.minecraft.client.main.Main");
         }
     }
 
-    cmd.arg(&profile_cache.main_class)
+    command
+        .arg(&profile.main_class)
         .arg("--username")
-        .arg(&active_acc.username)
+        .arg(&active_account.username)
         .arg("--version")
         .arg(format!("WIST-Fabric-{}", game_version))
         .arg("--gameDir")
@@ -978,77 +1311,148 @@ async fn launch_minecraft(
         .arg("--assetsDir")
         .arg(assets_dir.to_string_lossy().to_string())
         .arg("--assetIndex")
-        .arg(&profile_cache.asset_index_id)
+        .arg(&profile.asset_index_id)
         .arg("--uuid")
-        .arg(&active_acc.uuid)
+        .arg(&active_account.uuid)
         .arg("--accessToken")
         .arg("0")
         .arg("--userType")
         .arg("legacy");
 
-    let stderr_file = fs::File::create(logs_dir.join("jvm-stderr.log")).ok();
-    cmd.stderr(stderr_file.map(Stdio::from).unwrap_or(Stdio::null()));
-
     let mut discord_detail = format!("Играет в Minecraft {} (Fabric)", game_version);
-    if let Some(ref srv) = server_address {
-        let trimmed = srv.trim();
-        if !trimmed.is_empty() && is_valid_server(trimmed) {
-            config.last_server = trimmed.to_string();
+
+    if let Some(server) = server_address {
+        let server = server.trim();
+
+        if !server.is_empty() {
+            if !is_valid_server(server) {
+                return Err("Некорректный адрес сервера".to_string());
+            }
+
+            config.last_server = server.to_string();
             let _ = save_config(config.clone());
-            discord_detail = format!("На сервере {} ({})", trimmed, game_version);
+
+            discord_detail = format!("На сервере {} ({})", server, game_version);
+
             if game_version == "1.16.5" {
-                let parts: Vec<&str> = trimmed.split(':').collect();
-                cmd.arg("--server").arg(parts[0]);
-                if parts.len() > 1 {
-                    cmd.arg("--port").arg(parts[1]);
+                let (host, port) = match server.rsplit_once(':') {
+                    Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => {
+                        (host, Some(port))
+                    }
+                    _ => (server, None),
+                };
+
+                command.arg("--server").arg(host);
+
+                if let Some(port) = port {
+                    command.arg("--port").arg(port);
                 }
             } else {
-                cmd.arg("--quickPlayMultiplayer").arg(trimmed);
+                command
+                    .arg("--quickPlayMultiplayer")
+                    .arg(server);
             }
         }
     }
 
+    let stderr_path = logs_dir.join("jvm-stderr.log");
+    let stdout_path = logs_dir.join("jvm-stdout.log");
+
+    let stderr_file = fs::File::create(&stderr_path).ok();
+    let stdout_file = fs::File::create(&stdout_path).ok();
+
+    command.stderr(
+        stderr_file
+            .map(Stdio::from)
+            .unwrap_or(Stdio::null()),
+    );
+
+    command.stdout(
+        stdout_file
+            .map(Stdio::from)
+            .unwrap_or(Stdio::null()),
+    );
+
     #[cfg(target_os = "windows")]
     if config.high_priority {
-        cmd.creation_flags(0x00008000);
+        // ABOVE_NORMAL_PRIORITY_CLASS — безопаснее, чем HIGH_PRIORITY_CLASS.
+        command.creation_flags(0x00008000);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить Java ({}). Ошибка: {}", java_bin, e))?;
+    emit("Запуск игрового процесса...", 98);
 
-    tokio::time::sleep(Duration::from_millis(3000)).await;
+    let mut child = command.spawn().map_err(|e| {
+        format!(
+            "Не удалось запустить Java по пути {}: {}",
+            java_bin, e
+        )
+    })?;
+
+    // Короткая проверка раннего завершения JVM.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+
     if let Ok(Some(status)) = child.try_wait() {
-        let err_path = logs_dir.join("jvm-stderr.log");
-        let err_out = fs::read_to_string(&err_path).unwrap_or_default();
-        let first_line = err_out
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("JVM завершилась сразу после запуска");
-        return Err(format!("Ошибка JVM ({}): {}", status, first_line));
+        let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+        let details = if stderr.trim().is_empty() {
+            "JVM завершилась сразу после запуска. Подробности отсутствуют.".to_string()
+        } else {
+            stderr
+                .lines()
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        return Err(format!(
+            "Minecraft завершился при запуске. Код: {}\n{}",
+            status,
+            details
+        ));
     }
 
     emit("Игра запущена!", 100);
     let _ = app.emit("game-state", true);
+
     update_discord_presence(
         &discord_detail,
-        &format!("Ник: {} • WIST Engine", active_acc.username),
+        &format!("Ник: {} • WIST Engine", active_account.username),
     );
 
     if config.close_on_launch {
         app.exit(0);
-    } else if let Some(win) = app.get_webview_window("main") {
-        let _ = win.minimize();
+    } else if let Some(window) = app.get_webview_window("main") {
+        let _ = window.minimize();
     }
 
     let app_clone = app.clone();
+
     std::thread::spawn(move || {
-        let _ = child.wait();
+        let exit_status = child.wait();
+
         let _ = app_clone.emit("game-state", false);
-        update_discord_presence("В меню WIST Launcher v0.4.0", "Выбирает сборку Fabric");
-        if let Some(win) = app_clone.get_webview_window("main") {
-            let _ = win.unminimize();
-            let _ = win.set_focus();
+
+        if let Ok(status) = exit_status {
+            let _ = app_clone.emit(
+                "minecraft-exit",
+                serde_json::json!({
+                    "success": status.success(),
+                    "code": status.code()
+                }),
+            );
+        }
+
+        update_discord_presence(
+            "В меню WIST Launcher v0.4.0",
+            "Выбирает сборку Fabric",
+        );
+
+        if let Some(window) = app_clone.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
         }
     });
 
@@ -1067,12 +1471,17 @@ async fn build_and_cache_profile(
     meta_cache_dir: &Path,
     emit: &impl Fn(&str, u8),
 ) -> Result<LaunchProfileCache, String> {
-    emit(&format!("Поиск манифеста Minecraft {}...", game_version), 8);
-    let mojang_host = ["piston-meta", "mojang", "com"].join(".");
-    let manifest_url = format!("https://{}/mc/game/version_manifest_v2.json", mojang_host);
+    emit(
+        &format!("Поиск манифеста Minecraft {}...", game_version),
+        8,
+    );
+
+    let manifest_url =
+        "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+
     let manifest = fetch_json_cached(
         client,
-        &manifest_url,
+        manifest_url,
         &meta_cache_dir.join("manifest.json"),
         3600,
     )
@@ -1080,12 +1489,18 @@ async fn build_and_cache_profile(
 
     let version_url = manifest["versions"]
         .as_array()
-        .and_then(|arr| {
-            arr.iter()
-                .find(|v| v["id"].as_str() == Some(game_version))
-                .and_then(|v| v["url"].as_str())
+        .and_then(|versions| {
+            versions.iter().find(|version| {
+                version["id"].as_str() == Some(game_version)
+            })
         })
-        .ok_or_else(|| format!("Версия {} ещё не вышла на серверах Mojang", game_version))?
+        .and_then(|version| version["url"].as_str())
+        .ok_or_else(|| {
+            format!(
+                "Версия {} не найдена в манифесте Mojang",
+                game_version
+            )
+        })?
         .to_string();
 
     let version_json = fetch_json_cached(
@@ -1096,277 +1511,492 @@ async fn build_and_cache_profile(
     )
     .await?;
 
-    emit(&format!("Получение профиля Fabric {}...", game_version), 14);
-    let fabric_host = ["meta", "fabricmc", "net"].join(".");
-    let fabric_api_base = format!("https://{}/v2/versions/loader/", fabric_host);
-    let fabric_loaders = fetch_json_cached(
+    emit(
+        &format!("Получение профиля Fabric {}...", game_version),
+        14,
+    );
+
+    let fabric_api = format!(
+        "https://meta.fabricmc.net/v2/versions/loader/{}",
+        game_version
+    );
+
+    let loaders = fetch_json_cached(
         client,
-        &format!("{}{}", fabric_api_base, game_version),
+        &fabric_api,
         &meta_cache_dir.join(format!("fabric-loaders-{}.json", game_version)),
         3600,
     )
     .await?;
 
-    let loader_version = fabric_loaders
+    let loader_version = loaders
         .as_array()
         .and_then(|arr| arr.first())
         .and_then(|item| item["loader"]["version"].as_str())
-        .ok_or_else(|| format!("Загрузчик Fabric пока недоступен для {}", game_version))?
+        .ok_or_else(|| {
+            format!(
+                "Загрузчик Fabric пока недоступен для {}",
+                game_version
+            )
+        })?
         .to_string();
 
     let fabric_profile_url = format!(
-        "{}{}/{}/profile/json",
-        fabric_api_base, game_version, loader_version
+        "https://meta.fabricmc.net/v2/versions/loader/{}/{}/profile/json",
+        game_version,
+        loader_version
     );
+
     let fabric_profile = fetch_json_cached(
         client,
         &fabric_profile_url,
-        &meta_cache_dir.join(format!("fabric-profile-{}-{}.json", game_version, loader_version)),
+        &meta_cache_dir.join(format!(
+            "fabric-profile-{}-{}.json",
+            game_version,
+            loader_version
+        )),
         86400,
     )
     .await?;
 
     emit("Загрузка ядра client.jar...", 22);
-    let client_url = version_json["downloads"]["client"]["url"]
+
+    let client_download = &version_json["downloads"]["client"];
+
+    let client_url = client_download["url"]
         .as_str()
         .ok_or("Не найдена ссылка на client.jar")?;
-    let client_sha1 = version_json["downloads"]["client"]["sha1"].as_str();
-    let client_jar = versions_dir.join(format!("{}.jar", game_version));
-    download_if_missing_sha1(client, client_url, &client_jar, client_sha1).await?;
 
-    let mut classpath: Vec<String> = Vec::new();
-    let mut seen_libs: HashSet<String> = HashSet::new();
-    let maven_host = ["maven", "fabricmc", "net"].join(".");
-    let default_maven = format!("https://{}/", maven_host);
+    let client_sha1 = client_download["sha1"].as_str();
+
+    let client_jar = versions_dir.join(format!("{}.jar", game_version));
+
+    download_if_missing_sha1(
+        client,
+        client_url,
+        &client_jar,
+        client_sha1,
+    )
+    .await?;
+
+    let mut classpath = Vec::new();
+    let mut seen_libraries = HashSet::new();
+
+    let default_maven = "https://maven.fabricmc.net/";
 
     emit("Загрузка библиотек Fabric...", 32);
-    let sem = Arc::new(Semaphore::new(16));
-    let mut lib_tasks = Vec::new();
 
-    if let Some(f_libs) = fabric_profile["libraries"].as_array() {
-        for lib in f_libs {
-            if let Some(name) = lib["name"].as_str() {
-                if let Some(rel) = maven_to_path(name) {
-                    let base_url = lib["url"].as_str().unwrap_or(&default_maven);
-                    let url = format!("{}{}", base_url, rel);
-                    let target = libs_dir.join(&rel);
-                    if seen_libs.insert(rel.clone()) {
-                        classpath.push(target.to_string_lossy().to_string());
-                    }
-                    {
-                        let permit = sem.clone().acquire_owned().await.map_err(|e| e.to_string())?;
-                        let cli = client.clone();
-                        let target_c = target.clone();
-                        lib_tasks.push(tokio::spawn(async move {
-                            let res = download_if_missing_sha1(&cli, &url, &target_c, None).await;
-                            drop(permit);
-                            res
-                        }));
-                    }
-                }
+    let semaphore = Arc::new(Semaphore::new(MAX_DOWNLOADS));
+    let mut library_tasks = Vec::new();
+
+    if let Some(fabric_libraries) = fabric_profile["libraries"].as_array() {
+        for library in fabric_libraries {
+            let name = match library["name"].as_str() {
+                Some(name) => name,
+                None => continue,
+            };
+
+            let relative = match maven_to_path(name) {
+                Some(path) => path,
+                None => continue,
+            };
+
+            if !seen_libraries.insert(relative.clone()) {
+                continue;
             }
+
+            let base_url = library["url"]
+                .as_str()
+                .unwrap_or(default_maven);
+
+            let url = format!(
+                "{}{}",
+                base_url.trim_end_matches('/').to_string() + "/",
+                relative
+            );
+
+            let target = libs_dir.join(&relative);
+
+            classpath.push(target.to_string_lossy().to_string());
+
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let cli = client.clone();
+
+            library_tasks.push(tokio::spawn(async move {
+                let result = download_if_missing_sha1(
+                    &cli,
+                    &url,
+                    &target,
+                    None,
+                )
+                .await;
+
+                drop(permit);
+                result
+            }));
         }
     }
 
-    emit("Загрузка библиотек Mojang и natives...", 46);
-    let natives_marker = natives_dir.join(".extracted");
-    let natives_already = natives_marker.exists()
-        && fs::read_dir(natives_dir)
-            .map(|entries| entries.flatten().any(|entry| {
-                entry.path().extension().and_then(|ext| ext.to_str())
-                    .map(|ext| ext.eq_ignore_ascii_case("dll")).unwrap_or(false)
-            }))
-            .unwrap_or(false);
-    let mut native_archives: Vec<PathBuf> = Vec::new();
+    emit("Загрузка библиотек Mojang и natives...", 44);
 
-    if let Some(m_libs) = version_json["libraries"].as_array() {
-        for lib in m_libs {
+    let mut native_archives = Vec::<PathBuf>::new();
+
+    if let Some(mojang_libraries) = version_json["libraries"].as_array() {
+        for library in mojang_libraries {
+            // Реализация ordered rules: последнее подходящее правило определяет действие.
             let mut allowed = true;
-            if let Some(rules) = lib["rules"].as_array() {
+
+            if let Some(rules) = library["rules"].as_array() {
                 allowed = false;
+
                 for rule in rules {
-                    let action = rule["action"].as_str().unwrap_or("allow");
                     let os_name = rule["os"]["name"].as_str();
-                    if os_name.is_none() || os_name == Some("windows") {
-                        allowed = action == "allow";
+
+                    let os_matches = os_name
+                        .map(|name| name == "windows")
+                        .unwrap_or(true);
+
+                    let arch_matches = rule["os"]["arch"]
+                        .as_str()
+                        .map(|arch| {
+                            arch == "x86_64"
+                                || arch == "amd64"
+                                || arch == "x86"
+                        })
+                        .unwrap_or(true);
+
+                    if os_matches && arch_matches {
+                        allowed = rule["action"].as_str() == Some("allow");
                     }
                 }
             }
+
             if !allowed {
                 continue;
             }
 
-            if let Some(artifact) = lib["downloads"]["artifact"].as_object() {
-                if let (Some(path_str), Some(url)) = (
-                    artifact.get("path").and_then(|v| v.as_str()),
-                    artifact.get("url").and_then(|v| v.as_str()),
-                ) {
-                    let sha1 = artifact.get("sha1").and_then(|v| v.as_str());
-                    if !is_windows_x64_artifact(path_str) {
-                        continue;
-                    }
-                    let target = libs_dir.join(path_str);
-                    if seen_libs.insert(path_str.to_string()) {
-                        classpath.push(target.to_string_lossy().to_string());
-                    }
-                    {
-                        let permit = sem.clone().acquire_owned().await.map_err(|e| e.to_string())?;
-                        let cli = client.clone();
-                        let url_c = url.to_string();
-                        let target_c = target.clone();
-                        let sha1_c = sha1.map(|s| s.to_string());
-                        lib_tasks.push(tokio::spawn(async move {
-                            let res = download_if_missing_sha1(
-                                &cli,
-                                &url_c,
-                                &target_c,
-                                sha1_c.as_deref(),
-                            )
-                            .await;
-                            drop(permit);
-                            res
-                        }));
-                    }
-                    if path_str.contains("natives-windows") && !natives_already {
-                        native_archives.push(target.clone());
-                    }
+            if let Some(artifact) = library["downloads"]["artifact"].as_object() {
+                let path_str = match artifact.get("path").and_then(|v| v.as_str()) {
+                    Some(path) => path,
+                    None => continue,
+                };
+
+                let url = match artifact.get("url").and_then(|v| v.as_str()) {
+                    Some(url) => url,
+                    None => continue,
+                };
+
+                if !is_windows_x64_artifact(path_str) {
+                    continue;
+                }
+
+                let target = libs_dir.join(path_str);
+
+                if seen_libraries.insert(path_str.to_string()) {
+                    classpath.push(target.to_string_lossy().to_string());
+
+                    let sha1 = artifact
+                        .get("sha1")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+
+                    let cli = client.clone();
+                    let url = url.to_string();
+                    let target_clone = target.clone();
+
+                    let permit = semaphore
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| e.to_string())?;
+
+                    library_tasks.push(tokio::spawn(async move {
+                        let result = download_if_missing_sha1(
+                            &cli,
+                            &url,
+                            &target_clone,
+                            sha1.as_deref(),
+                        )
+                        .await;
+
+                        drop(permit);
+                        result
+                    }));
+                }
+
+                if path_str.contains("natives-windows") {
+                    native_archives.push(target);
                 }
             }
 
-            if let Some(classifiers) = lib["downloads"]["classifiers"].as_object() {
-                let native_key = lib["natives"]["windows"]
+            if let Some(classifiers) = library["downloads"]["classifiers"].as_object() {
+                let native_key = library["natives"]["windows"]
                     .as_str()
-                    .map(|s| s.replace("${arch}", "64"))
+                    .map(|value| value.replace("${arch}", "64"))
                     .unwrap_or_else(|| "natives-windows".to_string());
 
-                if let Some(native_obj) = classifiers.get(&native_key).and_then(|v| v.as_object()) {
-                    if let (Some(path_str), Some(url)) = (
-                        native_obj.get("path").and_then(|v| v.as_str()),
-                        native_obj.get("url").and_then(|v| v.as_str()),
-                    ) {
-                        let target = libs_dir.join(path_str);
-                        let classifier_sha1 = native_obj.get("sha1").and_then(|v| v.as_str()).map(str::to_string);
-                        let permit = sem.clone().acquire_owned().await.map_err(|e| e.to_string())?;
-                        let cli = client.clone();
-                        let url_c = url.to_string();
-                        let target_c = target.clone();
-                        lib_tasks.push(tokio::spawn(async move {
-                            let res = download_if_missing_sha1(&cli, &url_c, &target_c, classifier_sha1.as_deref()).await;
-                            drop(permit);
-                            res
-                        }));
-                        if !natives_already {
-                            native_archives.push(target.clone());
-                        }
-                    }
+                if let Some(native) = classifiers.get(&native_key).and_then(|v| v.as_object()) {
+                    let path_str = match native.get("path").and_then(|v| v.as_str()) {
+                        Some(path) => path,
+                        None => continue,
+                    };
+
+                    let url = match native.get("url").and_then(|v| v.as_str()) {
+                        Some(url) => url,
+                        None => continue,
+                    };
+
+                    let target = libs_dir.join(path_str);
+
+                    let sha1 = native
+                        .get("sha1")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+
+                    let cli = client.clone();
+                    let url = url.to_string();
+                    let target_clone = target.clone();
+
+                    let permit = semaphore
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| e.to_string())?;
+
+                    library_tasks.push(tokio::spawn(async move {
+                        let result = download_if_missing_sha1(
+                            &cli,
+                            &url,
+                            &target_clone,
+                            sha1.as_deref(),
+                        )
+                        .await;
+
+                        drop(permit);
+                        result
+                    }));
+
+                    native_archives.push(target);
                 }
             }
         }
     }
 
-    // Every library must finish successfully before native archives are opened.
-    for task in lib_tasks {
+    for task in library_tasks {
         task.await
-            .map_err(|e| format!("Задача загрузки библиотеки аварийно завершилась: {}", e))??;
+            .map_err(|e| format!("Задача загрузки библиотеки завершилась с ошибкой: {}", e))??;
     }
 
-    if !natives_already {
+    // Пересоздаём natives, если нет валидного маркера и DLL.
+    let natives_marker = natives_dir.join(".extracted");
+
+    let natives_valid = natives_marker.is_file()
+        && fs::read_dir(natives_dir)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .path()
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(|ext| ext.eq_ignore_ascii_case("dll"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+
+    if !natives_valid {
+        let _ = fs::remove_file(&natives_marker);
+
+        if let Ok(entries) = fs::read_dir(natives_dir) {
+            for entry in entries.flatten() {
+                if entry.path().extension().and_then(|ext| ext.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("dll"))
+                    .unwrap_or(false)
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
         let mut extracted_any = false;
+
         for archive_path in &native_archives {
-            let zip_bytes = fs::read(&archive_path)
-                .map_err(|e| format!("Не удалось прочитать natives-архив {}: {}", archive_path.display(), e))?;
-            let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
-                .map_err(|e| format!("Повреждён natives-архив {}: {}", archive_path.display(), e))?;
+            if !archive_path.is_file() {
+                continue;
+            }
+
+            let bytes = fs::read(archive_path).map_err(|e| {
+                format!(
+                    "Не удалось прочитать natives-архив {}: {}",
+                    archive_path.display(),
+                    e
+                )
+            })?;
+
+            let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| {
+                format!(
+                    "Повреждён natives-архив {}: {}",
+                    archive_path.display(),
+                    e
+                )
+            })?;
+
             for index in 0..archive.len() {
-                let mut file = archive.by_index(index)
-                    .map_err(|e| format!("Ошибка чтения natives-архива {}: {}", archive_path.display(), e))?;
+                let mut file = archive.by_index(index).map_err(|e| e.to_string())?;
                 let entry_name = file.name().to_string();
+
                 if !entry_name.to_lowercase().ends_with(".dll") {
                     continue;
                 }
-                let filename = Path::new(&entry_name).file_name()
-                    .ok_or_else(|| format!("Некорректное имя DLL в {}", archive_path.display()))?;
+
+                let filename = Path::new(&entry_name)
+                    .file_name()
+                    .ok_or("Некорректное имя DLL в natives-архиве")?;
+
                 let output_path = natives_dir.join(filename);
+
                 let mut output = fs::File::create(&output_path)
-                    .map_err(|e| format!("Не удалось создать {}: {}", output_path.display(), e))?;
+                    .map_err(|e| e.to_string())?;
+
                 std::io::copy(&mut file, &mut output)
-                    .map_err(|e| format!("Не удалось распаковать {}: {}", output_path.display(), e))?;
+                    .map_err(|e| e.to_string())?;
+
                 extracted_any = true;
             }
         }
+
         if !extracted_any && !native_archives.is_empty() {
-            return Err("Архивы natives загружены, но DLL не удалось извлечь".to_string());
+            return Err(
+                "Архивы natives загружены, но DLL не удалось извлечь".to_string()
+            );
         }
+
         if extracted_any {
             fs::write(&natives_marker, "ok")
-                .map_err(|e| format!("Не удалось сохранить маркер natives: {}", e))?;
+                .map_err(|e| e.to_string())?;
         }
     }
 
     classpath.push(client_jar.to_string_lossy().to_string());
 
-    emit("16-поточная загрузка звуков и ассетов...", 65);
+    emit("Подготовка индекса ресурсов...", 62);
+
     let asset_index_id = version_json["assetIndex"]["id"]
         .as_str()
-        .unwrap_or("1.16")
+        .ok_or("Не найден ID assetIndex")?
         .to_string();
+
     let asset_index_url = version_json["assetIndex"]["url"]
         .as_str()
-        .ok_or("Не найден assetIndex")?;
+        .ok_or("Не найдена ссылка assetIndex")?;
+
+    let asset_index_sha1 = version_json["assetIndex"]["sha1"].as_str();
+
     let index_file = assets_dir
         .join("indexes")
         .join(format!("{}.json", asset_index_id));
-    let asset_index_sha1 = version_json["assetIndex"]["sha1"].as_str();
-    download_if_missing_sha1(client, asset_index_url, &index_file, asset_index_sha1).await?;
 
-    let index_content: Value =
-        serde_json::from_str(&fs::read_to_string(&index_file).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+    download_if_missing_sha1(
+        client,
+        asset_index_url,
+        &index_file,
+        asset_index_sha1,
+    )
+    .await?;
 
-    let res_host = ["resources", "download", "minecraft", "net"].join(".");
-    let resources_base = format!("https://{}/", res_host);
+    let index_content: Value = serde_json::from_slice(
+        &fs::read(&index_file).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("Некорректный индекс ресурсов: {}", e))?;
+
+    emit("Загрузка ресурсов Minecraft...", 66);
+
+    let resource_base = "https://resources.download.minecraft.net/";
 
     if let Some(objects) = index_content["objects"].as_object() {
-        let sem = Arc::new(Semaphore::new(16));
+        let semaphore = Arc::new(Semaphore::new(MAX_DOWNLOADS));
         let mut tasks = Vec::new();
 
-        for (_name, obj) in objects {
-            if let Some(hash) = obj["hash"].as_str() {
-                if hash.len() >= 2 {
-                    let prefix = hash[0..2].to_string();
-                    let hash_str = hash.to_string();
-                    let obj_path = assets_dir.join("objects").join(&prefix).join(&hash_str);
-                    let permit = sem.clone().acquire_owned().await.map_err(|e| e.to_string())?;
-                    let cli = client.clone();
-                    let url = format!("{}{}/{}", resources_base, prefix, hash_str);
-                    let hash_c = hash_str.clone();
-                    tasks.push(tokio::spawn(async move {
-                        let res = download_if_missing_sha1(&cli, &url, &obj_path, Some(&hash_c)).await;
-                        drop(permit);
-                        res
-                    }));
-                }
+        for object in objects.values() {
+            let hash = match object["hash"].as_str() {
+                Some(hash) if hash.len() == 40 && hash.is_ascii() => hash.to_string(),
+                _ => continue,
+            };
+
+            let prefix = hash[..2].to_string();
+
+            let target = assets_dir
+                .join("objects")
+                .join(&prefix)
+                .join(&hash);
+
+            // Пропускаем уже существующие объекты.
+            if target.is_file()
+                && fs::metadata(&target)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false)
+            {
+                continue;
             }
+
+            let url = format!("{}{}/{}", resource_base, prefix, hash);
+            let expected = hash.clone();
+            let cli = client.clone();
+
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| e.to_string())?;
+
+            tasks.push(tokio::spawn(async move {
+                let result = download_if_missing_sha1(
+                    &cli,
+                    &url,
+                    &target,
+                    Some(&expected),
+                )
+                .await;
+
+                drop(permit);
+                result
+            }));
         }
 
-        let total = tasks.len().max(1);
-        for (done, task) in tasks.into_iter().enumerate() {
+        let total = tasks.len();
+
+        for (index, task) in tasks.into_iter().enumerate() {
             task.await
-                .map_err(|e| format!("Задача загрузки ассета аварийно завершилась: {}", e))??;
-            if done % 150 == 0 {
-                let pct = 65 + ((done * 30) / total) as u8;
-                emit(&format!("Загрузка ассетов ({}/{})...", done, total), pct);
+                .map_err(|e| format!("Ошибка загрузки ассета: {}", e))??;
+
+            if index % 100 == 0 || index + 1 == total {
+                let percent = if total == 0 {
+                    94
+                } else {
+                    66 + (((index + 1) * 27) / total) as u8
+                };
+
+                emit(
+                    &format!("Загрузка ресурсов ({}/{})...", index + 1, total),
+                    percent.min(93),
+                );
             }
         }
     }
 
     let mut extra_jvm_args = Vec::new();
-    if let Some(f_jvm) = fabric_profile["arguments"]["jvm"].as_array() {
-        for item in f_jvm {
-            if let Some(s) = item.as_str() {
-                extra_jvm_args.push(s.to_string());
-            } else if let Some(val) = item["value"].as_str() {
-                extra_jvm_args.push(val.to_string());
+
+    if let Some(arguments) = fabric_profile["arguments"]["jvm"].as_array() {
+        for item in arguments {
+            if let Some(value) = item.as_str() {
+                extra_jvm_args.push(value.to_string());
+            } else if let Some(value) = item["value"].as_str() {
+                extra_jvm_args.push(value.to_string());
             }
         }
     }
@@ -1375,6 +2005,10 @@ async fn build_and_cache_profile(
         .as_str()
         .unwrap_or("net.fabricmc.loader.impl.launch.knot.KnotClient")
         .to_string();
+
+    if main_class.trim().is_empty() {
+        return Err("Fabric вернул пустой mainClass".to_string());
+    }
 
     let cache = LaunchProfileCache {
         cache_rev: CURRENT_CACHE_REV,
@@ -1385,15 +2019,32 @@ async fn build_and_cache_profile(
         classpath,
         extra_jvm_args,
     };
-    if let Ok(json_str) = serde_json::to_string_pretty(&cache) {
-        let _ = fs::write(cache_file, json_str);
+
+    let serialized = serde_json::to_vec_pretty(&cache)
+        .map_err(|e| e.to_string())?;
+
+    let temp_cache = cache_file.with_extension("json.part");
+
+    fs::write(&temp_cache, serialized)
+        .map_err(|e| format!("Не удалось записать кэш запуска: {}", e))?;
+
+    if cache_file.exists() {
+        fs::remove_file(cache_file)
+            .map_err(|e| format!("Не удалось заменить кэш запуска: {}", e))?;
     }
+
+    fs::rename(&temp_cache, cache_file)
+        .map_err(|e| format!("Не удалось сохранить кэш запуска: {}", e))?;
+
+    emit("Профиль Minecraft готов!", 95);
+
     Ok(cache)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     start_discord_worker();
+
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             load_config,
