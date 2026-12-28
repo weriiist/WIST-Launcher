@@ -1002,6 +1002,7 @@ async fn fetch_json_cached(
         }
     }
 }
+
 #[tauri::command]
 async fn launch_minecraft(
     app: AppHandle,
@@ -1083,8 +1084,7 @@ async fn launch_minecraft(
                 custom_java.display()
             ));
         }
-
-        custom_java.to_string_lossy().to_string()
+                custom_java.to_string_lossy().to_string()
     };
 
     emit("Проверка кэша WIST...", 8);
@@ -1267,8 +1267,10 @@ async fn launch_minecraft(
         .arg("-Djava.net.preferIPv4Stack=true")
         .arg("-Djava.net.preferIPv4Addresses=true")
         .arg("-Dnetworkaddress.cache.ttl=30")
-        .arg("-Djava.library.path")
-        .arg(natives_dir.to_string_lossy().to_string())
+        .arg(format!(
+            "-Djava.library.path={}",
+            natives_dir.to_string_lossy()
+        ))
         .arg("-Dminecraft.launcher.brand=WIST-Launcher")
         .arg("-Dminecraft.launcher.version=0.4.0");
 
