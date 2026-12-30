@@ -190,7 +190,13 @@ export default function App() {
       saveTimer.current = null;
     }
     setConfig(next);
-    await invoke("save_config", { config: next });
+    try {
+      await invoke("save_config", { config: next });
+    } catch (err) {
+      console.error("Не удалось сохранить настройки WIST:", err);
+      setStatusIsError(true);
+      setStatusMsg(`Не удалось сохранить настройки: ${String(err)}`);
+    }
   };
 
   const updateConfigDebounced = (next: LauncherConfig) => {
@@ -213,19 +219,32 @@ export default function App() {
 
   const handleOpenModsFolder = async () => {
     if (!config) return;
-    await invoke("open_mods_folder", { gameVersion: config.selected_version });
+    try {
+      await invoke("open_mods_folder", { gameVersion: config.selected_version });
+    } catch (err) {
+      setModMsg(String(err));
+    }
   };
 
   const handleOpenInstanceFolder = async () => {
     if (!config) return;
-    await invoke("open_instance_folder", { gameVersion: config.selected_version });
+    try {
+      await invoke("open_instance_folder", { gameVersion: config.selected_version });
+    } catch (err) {
+      setModMsg(String(err));
+    }
   };
 
   const handleClearCache = async () => {
     if (!config) return;
-    await invoke("clear_version_cache", { gameVersion: config.selected_version });
-    setStatusIsError(false);
-    setStatusMsg("Кэш запуска сброшен");
+    try {
+      await invoke("clear_version_cache", { gameVersion: config.selected_version });
+      setStatusIsError(false);
+      setStatusMsg("Кэш запуска сброшен");
+    } catch (err) {
+      setStatusIsError(true);
+      setStatusMsg(String(err));
+    }
   };
 
   const handleSearchMods = async (q = modQuery, ver = config?.selected_version || "1.21.4") => {
@@ -287,11 +306,15 @@ export default function App() {
 
   const handleDeleteMod = async (filename: string) => {
     if (!config) return;
-    await invoke("delete_installed_mod", {
-      gameVersion: config.selected_version,
-      filename,
-    });
-    await refreshInstalledMods(config.selected_version);
+    try {
+      await invoke("delete_installed_mod", {
+        gameVersion: config.selected_version,
+        filename,
+      });
+      await refreshInstalledMods(config.selected_version);
+    } catch (err) {
+      setModMsg(String(err));
+    }
   };
 
   const handleAddAccount = async () => {
@@ -307,7 +330,14 @@ export default function App() {
       setStatusMsg("Такой профиль уже существует");
       return;
     }
-    const acc = await invoke<Account>("create_offline_account", { username: clean });
+    let acc: Account;
+    try {
+      acc = await invoke<Account>("create_offline_account", { username: clean });
+    } catch (err) {
+      setStatusIsError(true);
+      setStatusMsg(String(err));
+      return;
+    }
     const next: LauncherConfig = {
       ...config,
       accounts: [...config.accounts, acc],
@@ -362,8 +392,13 @@ export default function App() {
 
   const handleAutoJava = async () => {
     if (!config) return;
-    const detected = await invoke<string>("auto_detect_java");
-    await updateConfig({ ...config, java_path: detected });
+    try {
+      const detected = await invoke<string>("auto_detect_java");
+      await updateConfig({ ...config, java_path: detected });
+    } catch (err) {
+      setStatusIsError(true);
+      setStatusMsg(`Автопоиск Java не удался: ${String(err)}`);
+    }
   };
 
   const minimizeWindow = () => getCurrentWindow().minimize();
