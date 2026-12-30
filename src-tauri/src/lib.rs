@@ -916,6 +916,29 @@ fn is_windows_x64_artifact(path: &str) -> bool {
     true
 }
 
+fn java_argfile_quote(value: &str) -> String {
+    // Java launcher argument files support UTF-8. Escape backslashes and quotes
+    // inside a quoted argument so Windows paths and Cyrillic names survive.
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{}\"", escaped)
+}
+
+fn write_classpath_argfile(instance_dir: &Path, classpath: &str) -> Result<PathBuf, String> {
+    let unique = format!(
+        "wist-classpath-{}-{}.args",
+        std::process::id(),
+        current_unix_ts()
+    );
+    let path = instance_dir.join(unique);
+    let content = format!("-cp\n{}\n", java_argfile_quote(classpath));
+
+    fs::write(&path, content.as_bytes()).map_err(|e| {
+        format!("Не удалось создать Java argument file {}: {}", path.display(), e)
+    })?;
+
+    Ok(path)
+}
+
 fn classpath_signature(paths: &[String]) -> String {
     let mut hasher = Md5::new();
 
@@ -1248,6 +1271,7 @@ async fn launch_minecraft(
     }
 
     let classpath = profile.classpath.join(";");
+    let classpath_argfile = write_classpath_argfile(&instance_dir, &classpath)?;
 
     // Не используем агрессивные экспериментальные G1-флаги:
     // стандартные настройки G1GC стабильнее на разных компьютерах.
@@ -1258,7 +1282,7 @@ async fn launch_minecraft(
 
     command
         .current_dir(&instance_dir)
-        .env("CLASSPATH", &classpath)
+        .arg(format!("@{}", classpath_argfile.to_string_lossy()))
         .arg(format!("-Xmx{}M", max_ram))
         .arg(format!("-Xms{}M", min_ram))
         .arg("-XX:+UseG1GC")
@@ -1392,6 +1416,8 @@ async fn launch_minecraft(
 
     // Короткая проверка раннего завершения JVM.
     tokio::time::sleep(Duration::from_millis(900)).await;
+    // К этому моменту Java launcher уже прочитал @argfile.
+    let _ = fs::remove_file(&classpath_argfile);
 
     if let Ok(Some(status)) = child.try_wait() {
         let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
