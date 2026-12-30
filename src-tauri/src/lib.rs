@@ -1300,23 +1300,16 @@ async fn launch_minecraft(
         return Err("Имя игрока не может быть пустым".to_string());
     }
 
-    let classpath = profile.classpath.join(";");
+        let base_prefix = format!("{}\\", base_dir.to_string_lossy());
+    let classpath = profile
+        .classpath
+        .iter()
+        .map(|p| p.strip_prefix(&base_prefix).unwrap_or(p).to_string())
+        .collect::<Vec<_>>()
+        .join(";");
 
-    // Собираем ВСЕ аргументы (classpath, JVM-флаги, main class, игровые параметры)
-    // и передаём их через UTF-8 @argfile launch_args.txt. CLASSPATH через env()
-    // больше не используется — на Windows он обрезается на 32 767 символах,
-    // из-за чего класс KnotClient не находился и игра крашилась при запуске.
     let mut args: Vec<String> = Vec::new();
 
-    // -cp строго последним аргументом перед main class: Java launcher использует
-    // последнее значение -cp, поэтому client.jar + fabric-loader гарантированно
-    // попадают в classpath и не теряются.
-    args.push("-cp".to_string());
-    args.push(classpath);
-
-    // Не используем агрессивные экспериментальные флаги (G1NewSizePercent,
-    // G1HeapRegionSize, TieredCompilation и т.п.) — только универсальные JVM-флаги,
-    // совместимые с Java 17 / 21 / 25.
     let max_ram = config.ram_mb.clamp(1024, 32768);
     let min_ram = (max_ram / 4).clamp(512, 2048).min(max_ram);
 
@@ -1335,12 +1328,10 @@ async fn launch_minecraft(
     args.push("-Dminecraft.launcher.brand=WIST-Launcher".to_string());
     args.push("-Dminecraft.launcher.version=0.4.0".to_string());
 
-    // Java 25 требует разрешения на native access для некоторых библиотек.
     if required_java_major(&game_version) >= 25 {
         args.push("--enable-native-access=ALL-UNNAMED".to_string());
     }
 
-    // Автоподключение WIST Core через -Dfabric.addMods.
     let wist_core_versioned = core_dir.join(format!("wist-core-{}.jar", game_version));
     let wist_core_universal = core_dir.join("wist-core.jar");
 
@@ -1364,6 +1355,8 @@ async fn launch_minecraft(
         }
     }
 
+    args.push("-cp".to_string());
+    args.push(classpath);
     args.push(profile.main_class.clone());
     args.push("--username".to_string());
     args.push(active_account.username.clone());
@@ -1419,24 +1412,17 @@ async fn launch_minecraft(
         }
     }
 
-    // Папки mods / resourcepacks / core уже созданы выше перед сборкой профиля —
-    // игра не падает из-за отсутствующих директорий на первом запуске.
-
-    let launch_argfile = write_launch_argfile(&instance_dir, &args)?;
-
     let stderr_path = logs_dir.join("jvm-stderr.log");
     let stdout_path = logs_dir.join("jvm-stdout.log");
 
     let stderr_file = fs::File::create(&stderr_path).ok();
     let stdout_file = fs::File::create(&stdout_path).ok();
 
-    let mut command = Command::new(&java_bin);
+       let mut command = Command::new(&java_bin);
 
     command
-        .current_dir(&instance_dir)
-        // Единственный аргумент командной строки — путь к @argfile (UTF-8):
-        // лимит CreateProcess 32 КБ и обрезка env CLASSPATH больше не страшны.
-        .arg(format!("@{}", launch_argfile.to_string_lossy()))
+        .current_dir(&base_dir)
+        .args(&args)
         .stderr(
             stderr_file
                 .map(Stdio::from)
@@ -1450,28 +1436,20 @@ async fn launch_minecraft(
 
     #[cfg(target_os = "windows")]
     if config.high_priority {
-        // ABOVE_NORMAL_PRIORITY_CLASS — безопаснее, чем HIGH_PRIORITY_CLASS.
         command.creation_flags(0x00008000);
     }
 
-    emit("Запуск игрового процесса...", 98);
-
     let mut child = command.spawn().map_err(|e| {
-        let _ = fs::remove_file(&launch_argfile);
         format!(
-            "Не удалось запустить Java по пути {}: {}",
+            "Не удалось запустить Java ({}). Ошибка: {}",
             java_bin, e
         )
     })?;
 
-    // Короткая проверка раннего завершения JVM.
-    // ВАЖНО: асинхронный tokio::time::sleep вместо блокирующего std::thread::sleep —
-    // блокировка async-потоки Tauri могла подвешивать UI и события прогресса.
     tokio::time::sleep(Duration::from_millis(900)).await;
-    // К этому моменту Java launcher уже прочитал @argfile.
-    let _ = fs::remove_file(&launch_argfile);
 
     if let Ok(Some(status)) = child.try_wait() {
+
         let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
         let details = if stderr.trim().is_empty() {
             "JVM завершилась сразу после запуска. Подробности отсутствуют.".to_string()
