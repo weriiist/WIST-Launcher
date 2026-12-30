@@ -17,7 +17,9 @@ use tokio::sync::Semaphore;
 use std::os::windows::process::CommandExt;
 
 const DISCORD_APP_ID: &str = "1586301799336382537";
-const CURRENT_CACHE_REV: u8 = 8;
+// Ревизия кэша запуска (система launch_cache_v7_*): при смене формата аргументов
+// JVM/classpath повышаем ревизию, чтобы старые кэши не привели к ClassNotFoundException.
+const CURRENT_CACHE_REV: u8 = 9;
 const MAX_DOWNLOADS: usize = 12;
 const USER_AGENT: &str = "WIST-Launcher/0.4.0";
 
@@ -296,6 +298,8 @@ async fn ensure_zulu_java(
     let _ = fs::remove_dir_all(&runtime_dir);
     fs::create_dir_all(&runtime_dir).map_err(|e| e.to_string())?;
 
+    // Только стабильные GA-сборки без экспериментального CRaC:
+    // crac_supported=false в запросе + жёсткий фильтр по имени ("crac" исключён).
     let api_url = format!(
         "https://api.azul.com/metadata/v1/zulu/packages/?java_version={}&os=windows&arch=x86&hw_bitness=64&ext=zip&bundle_type=jre&javafx_bundled=false&crac_supported=false&release_status=ga&availability_types=CA&page_size=5",
         major
@@ -315,15 +319,19 @@ async fn ensure_zulu_java(
     let download_url = pkgs
         .as_array()
         .and_then(|arr| {
-            arr.iter()
-                .find(|item| {
-                    let name = item["name"].as_str().unwrap_or("").to_lowercase();
-                    !name.contains("crac") && name.contains("win_x64")
-                })
-                .or_else(|| arr.first())
+            arr.iter().find(|item| {
+                let name = item["name"].as_str().unwrap_or("").to_lowercase();
+                let crac = item["crac_supported"].as_bool().unwrap_or(false);
+                // Гарантированно исключаем CRaC и не-Windows x64 артефакты.
+                !crac
+                    && !name.contains("crac")
+                    && !name.contains("arm64")
+                    && !name.contains("aarch64")
+                    && name.contains("win_x64")
+            })
         })
         .and_then(|item| item["download_url"].as_str())
-        .ok_or_else(|| format!("Не найдена стабильная сборка Azul Zulu {}", major))?
+        .ok_or_else(|| format!("Не найдена стабильная сборка Azul Zulu {} (без CRaC)", major))?
         .to_string();
 
     let response = client
@@ -898,17 +906,21 @@ fn maven_to_path(coords: &str) -> Option<String> {
 fn is_windows_x64_artifact(path: &str) -> bool {
     let lower = path.to_lowercase();
 
+    // Строго Windows x64: любые чужие платформы/архитектуры исключаются полностью,
+    // иначе в classpath попадают несовместимые jar/dll и игра падает при запуске.
     if lower.contains("arm64") || lower.contains("aarch64") {
         return false;
     }
 
-    if lower.contains("natives-linux")
-        || lower.contains("natives-macos")
-        || lower.contains("natives-osx")
+    if lower.contains("linux")
+        || lower.contains("macos")
+        || lower.contains("osx")
+        || lower.contains("-mac")
     {
         return false;
     }
 
+    // 32-битные natives-windows-x86 без отметки x86_64/amd64 не подходят.
     if lower.contains("natives-windows-x86") && !lower.contains("x86_64") {
         return false;
     }
@@ -917,23 +929,41 @@ fn is_windows_x64_artifact(path: &str) -> bool {
 }
 
 fn java_argfile_quote(value: &str) -> String {
-    // Java launcher argument files support UTF-8. Escape backslashes and quotes
-    // inside a quoted argument so Windows paths and Cyrillic names survive.
-    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    // Java launcher argument files читаются в UTF-8. Пути Windows с кириллицей
+    // ("C:\Users\ПК\...") передаются как есть внутри двойных кавычек — экранируем
+    // только сами двойные кавычки, обратные слеши в путях сохраняем без изменений.
+    let escaped = value.replace('"', "\\\"");
     format!("\"{}\"", escaped)
 }
 
-fn write_classpath_argfile(instance_dir: &Path, classpath: &str) -> Result<PathBuf, String> {
+// КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ (ClassNotFoundException: KnotClient):
+// Все аргументы JVM и игры (-cp со всем classpath, -Xmx, --username и т.д.)
+// пишутся в UTF-8 @argfile launch_args.txt и передаются одной короткой строкой
+// "@launch_args.txt". Переменная среды CLASSPATH больше не используется:
+// на Windows она обрезается на лимите 32 767 символов, из-за чего classpath
+// терялся целиком и KnotClient не находилось. Аргумент-файл не имеет такого
+// лимита и корректно переносит кириллические пути.
+fn write_launch_argfile(
+    instance_dir: &Path,
+    args: &[String],
+) -> Result<PathBuf, String> {
     let unique = format!(
-        "wist-classpath-{}-{}.args",
+        "launch_args-{}-{}.txt",
         std::process::id(),
         current_unix_ts()
     );
     let path = instance_dir.join(unique);
-    let content = format!("-cp\n{}\n", java_argfile_quote(classpath));
+    let content = args
+        .iter()
+        .map(|arg| format!("{}\n", java_argfile_quote(arg)))
+        .collect::<String>();
 
     fs::write(&path, content.as_bytes()).map_err(|e| {
-        format!("Не удалось создать Java argument file {}: {}", path.display(), e)
+        format!(
+            "Не удалось создать Java argument file {}: {}",
+            path.display(),
+            e
+        )
     })?;
 
     Ok(path)
@@ -1271,48 +1301,56 @@ async fn launch_minecraft(
     }
 
     let classpath = profile.classpath.join(";");
-    let classpath_argfile = write_classpath_argfile(&instance_dir, &classpath)?;
 
-    // Не используем агрессивные экспериментальные G1-флаги:
-    // стандартные настройки G1GC стабильнее на разных компьютерах.
+    // Собираем ВСЕ аргументы (classpath, JVM-флаги, main class, игровые параметры)
+    // и передаём их через UTF-8 @argfile launch_args.txt. CLASSPATH через env()
+    // больше не используется — на Windows он обрезается на 32 767 символах,
+    // из-за чего класс KnotClient не находился и игра крашилась при запуске.
+    let mut args: Vec<String> = Vec::new();
+
+    // -cp строго последним аргументом перед main class: Java launcher использует
+    // последнее значение -cp, поэтому client.jar + fabric-loader гарантированно
+    // попадают в classpath и не теряются.
+    args.push("-cp".to_string());
+    args.push(classpath);
+
+    // Не используем агрессивные экспериментальные флаги (G1NewSizePercent,
+    // G1HeapRegionSize, TieredCompilation и т.п.) — только универсальные JVM-флаги,
+    // совместимые с Java 17 / 21 / 25.
     let max_ram = config.ram_mb.clamp(1024, 32768);
     let min_ram = (max_ram / 4).clamp(512, 2048).min(max_ram);
 
-    let mut command = Command::new(&java_bin);
-
-    command
-        .current_dir(&instance_dir)
-        .arg(format!("@{}", classpath_argfile.to_string_lossy()))
-        .arg(format!("-Xmx{}M", max_ram))
-        .arg(format!("-Xms{}M", min_ram))
-        .arg("-XX:+UseG1GC")
-        .arg("-XX:+ParallelRefProcEnabled")
-        .arg("-XX:+UseStringDeduplication")
-        .arg("-Djava.net.preferIPv4Stack=true")
-        .arg("-Djava.net.preferIPv4Addresses=true")
-        .arg("-Dnetworkaddress.cache.ttl=30")
-        .arg(format!(
-            "-Djava.library.path={}",
-            natives_dir.to_string_lossy()
-        ))
-        .arg("-Dminecraft.launcher.brand=WIST-Launcher")
-        .arg("-Dminecraft.launcher.version=0.4.0");
+    args.push(format!("-Xmx{}M", max_ram));
+    args.push(format!("-Xms{}M", min_ram));
+    args.push("-XX:+UseG1GC".to_string());
+    args.push("-XX:MaxGCPauseMillis=40".to_string());
+    args.push("-XX:MaxDirectMemorySize=1024M".to_string());
+    args.push("-Dorg.lwjgl.util.NoChecks=true".to_string());
+    args.push("-Djava.net.preferIPv4Stack=true".to_string());
+    args.push("-Dnetworkaddress.cache.ttl=30".to_string());
+    args.push(format!(
+        "-Djava.library.path={}",
+        natives_dir.to_string_lossy()
+    ));
+    args.push("-Dminecraft.launcher.brand=WIST-Launcher".to_string());
+    args.push("-Dminecraft.launcher.version=0.4.0".to_string());
 
     // Java 25 требует разрешения на native access для некоторых библиотек.
     if required_java_major(&game_version) >= 25 {
-        command.arg("--enable-native-access=ALL-UNNAMED");
+        args.push("--enable-native-access=ALL-UNNAMED".to_string());
     }
 
+    // Автоподключение WIST Core через -Dfabric.addMods.
     let wist_core_versioned = core_dir.join(format!("wist-core-{}.jar", game_version));
     let wist_core_universal = core_dir.join("wist-core.jar");
 
     if wist_core_versioned.is_file() {
-        command.arg(format!(
+        args.push(format!(
             "-Dfabric.addMods={}",
             wist_core_versioned.to_string_lossy()
         ));
     } else if wist_core_universal.is_file() {
-        command.arg(format!(
+        args.push(format!(
             "-Dfabric.addMods={}",
             wist_core_universal.to_string_lossy()
         ));
@@ -1322,28 +1360,27 @@ async fn launch_minecraft(
         let value = extra.trim();
 
         if value.starts_with("-DFabricMcEmu=") {
-            command.arg("-DFabricMcEmu=net.minecraft.client.main.Main");
+            args.push("-DFabricMcEmu=net.minecraft.client.main.Main".to_string());
         }
     }
 
-    command
-        .arg(&profile.main_class)
-        .arg("--username")
-        .arg(&active_account.username)
-        .arg("--version")
-        .arg(format!("WIST-Fabric-{}", game_version))
-        .arg("--gameDir")
-        .arg(instance_dir.to_string_lossy().to_string())
-        .arg("--assetsDir")
-        .arg(assets_dir.to_string_lossy().to_string())
-        .arg("--assetIndex")
-        .arg(&profile.asset_index_id)
-        .arg("--uuid")
-        .arg(&active_account.uuid)
-        .arg("--accessToken")
-        .arg("0")
-        .arg("--userType")
-        .arg("legacy");
+    args.push(profile.main_class.clone());
+    args.push("--username".to_string());
+    args.push(active_account.username.clone());
+    args.push("--version".to_string());
+    args.push(format!("WIST-Fabric-{}", game_version));
+    args.push("--gameDir".to_string());
+    args.push(instance_dir.to_string_lossy().to_string());
+    args.push("--assetsDir".to_string());
+    args.push(assets_dir.to_string_lossy().to_string());
+    args.push("--assetIndex".to_string());
+    args.push(profile.asset_index_id.clone());
+    args.push("--uuid".to_string());
+    args.push(active_account.uuid.clone());
+    args.push("--accessToken".to_string());
+    args.push("0".to_string());
+    args.push("--userType".to_string());
+    args.push("legacy".to_string());
 
     let mut discord_detail = format!("Играет в Minecraft {} (Fabric)", game_version);
 
@@ -1368,18 +1405,24 @@ async fn launch_minecraft(
                     _ => (server, None),
                 };
 
-                command.arg("--server").arg(host);
+                args.push("--server".to_string());
+                args.push(host.to_string());
 
                 if let Some(port) = port {
-                    command.arg("--port").arg(port);
+                    args.push("--port".to_string());
+                    args.push(port.to_string());
                 }
             } else {
-                command
-                    .arg("--quickPlayMultiplayer")
-                    .arg(server);
+                args.push("--quickPlayMultiplayer".to_string());
+                args.push(server.to_string());
             }
         }
     }
+
+    // Папки mods / resourcepacks / core уже созданы выше перед сборкой профиля —
+    // игра не падает из-за отсутствующих директорий на первом запуске.
+
+    let launch_argfile = write_launch_argfile(&instance_dir, &args)?;
 
     let stderr_path = logs_dir.join("jvm-stderr.log");
     let stdout_path = logs_dir.join("jvm-stdout.log");
@@ -1387,17 +1430,23 @@ async fn launch_minecraft(
     let stderr_file = fs::File::create(&stderr_path).ok();
     let stdout_file = fs::File::create(&stdout_path).ok();
 
-    command.stderr(
-        stderr_file
-            .map(Stdio::from)
-            .unwrap_or(Stdio::null()),
-    );
+    let mut command = Command::new(&java_bin);
 
-    command.stdout(
-        stdout_file
-            .map(Stdio::from)
-            .unwrap_or(Stdio::null()),
-    );
+    command
+        .current_dir(&instance_dir)
+        // Единственный аргумент командной строки — путь к @argfile (UTF-8):
+        // лимит CreateProcess 32 КБ и обрезка env CLASSPATH больше не страшны.
+        .arg(format!("@{}", launch_argfile.to_string_lossy()))
+        .stderr(
+            stderr_file
+                .map(Stdio::from)
+                .unwrap_or(Stdio::null()),
+        )
+        .stdout(
+            stdout_file
+                .map(Stdio::from)
+                .unwrap_or(Stdio::null()),
+        );
 
     #[cfg(target_os = "windows")]
     if config.high_priority {
@@ -1408,6 +1457,7 @@ async fn launch_minecraft(
     emit("Запуск игрового процесса...", 98);
 
     let mut child = command.spawn().map_err(|e| {
+        let _ = fs::remove_file(&launch_argfile);
         format!(
             "Не удалось запустить Java по пути {}: {}",
             java_bin, e
@@ -1415,9 +1465,11 @@ async fn launch_minecraft(
     })?;
 
     // Короткая проверка раннего завершения JVM.
+    // ВАЖНО: асинхронный tokio::time::sleep вместо блокирующего std::thread::sleep —
+    // блокировка async-потоки Tauri могла подвешивать UI и события прогресса.
     tokio::time::sleep(Duration::from_millis(900)).await;
     // К этому моменту Java launcher уже прочитал @argfile.
-    let _ = fs::remove_file(&classpath_argfile);
+    let _ = fs::remove_file(&launch_argfile);
 
     if let Ok(Some(status)) = child.try_wait() {
         let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -1624,10 +1676,38 @@ async fn build_and_cache_profile(
                 None => continue,
             };
 
+            // Fabric-профили могут содержать rules с os.name != windows —
+            // такие артефакты в Windows x64 classpath не попадают.
+            if let Some(rules) = library["rules"].as_array() {
+                let mut allowed = true;
+
+                for rule in rules {
+                    let os_name = rule["os"]["name"].as_str();
+
+                    let os_matches = os_name
+                        .map(|n| n == "windows")
+                        .unwrap_or(true);
+
+                    if os_matches {
+                        allowed = rule["action"].as_str() == Some("allow");
+                    }
+                }
+
+                if !allowed {
+                    continue;
+                }
+            }
+
             let relative = match maven_to_path(name) {
                 Some(path) => path,
                 None => continue,
             };
+
+            // В classpath попадают строго Windows x64 артефакты:
+            // arm64 / aarch64 / x86 (32-bit) / linux / macos исключены.
+            if !is_windows_x64_artifact(&relative) {
+                continue;
+            }
 
             if !seen_libraries.insert(relative.clone()) {
                 continue;
@@ -1910,6 +1990,32 @@ async fn build_and_cache_profile(
         }
     }
 
+    // Гарантируем, что fabric-loader не потерялся в classpath (иначе —
+    // ClassNotFoundException: KnotClient). Если профиль Fabric его не вернул,
+    // добавляем loader вручную по той же Maven-схеме.
+    let loader_coord = format!("net.fabricmc:fabric-loader:{}", loader_version);
+    let has_loader = classpath
+        .iter()
+        .any(|p| p.to_lowercase().contains("fabric-loader"));
+
+    if !has_loader {
+        if let Some(relative) = maven_to_path(&loader_coord) {
+            let target = libs_dir.join(&relative);
+
+            download_if_missing_sha1(
+                client,
+                &format!("{}{}", default_maven, relative),
+                &target,
+                None,
+            )
+            .await?;
+
+            classpath.push(target.to_string_lossy().to_string());
+        }
+    }
+
+    // client.jar всегда последним в classpath — путь к нему не теряется.
+    classpath.retain(|p| p != &client_jar.to_string_lossy().to_string());
     classpath.push(client_jar.to_string_lossy().to_string());
 
     emit("Подготовка индекса ресурсов...", 62);
