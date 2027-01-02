@@ -92,6 +92,7 @@ const WIST_MODPACKS = [
   },
 ];
 
+
 export default function App() {
   const [tab, setTab] = useState<"play" | "accounts" | "mods" | "modpacks" | "cosmetics" | "settings">("play");
   const [config, setConfig] = useState<LauncherConfig | null>(null);
@@ -136,6 +137,7 @@ export default function App() {
       setGameRunning(event.payload);
       if (!event.payload) {
         setProgress(null);
+        setLaunching(false);
       }
     });
 
@@ -149,7 +151,6 @@ export default function App() {
     };
   }, []);
 
-  // Загружаем адрес сервера только при смене версии, а не при каждом переключении вкладок.
   useEffect(() => {
     if (!config) return;
     let cancelled = false;
@@ -172,7 +173,6 @@ export default function App() {
     };
   }, [config?.selected_version]);
 
-  // Список модов загружаем только при открытии вкладки модов.
   useEffect(() => {
     if (!config || tab !== "mods") return;
     refreshInstalledMods(config.selected_version).catch((err) => {
@@ -184,19 +184,12 @@ export default function App() {
   }, [config?.selected_version, tab]);
 
   const updateConfig = async (next: LauncherConfig) => {
-    // Не даём старому отложенному сохранению перезаписать более новые настройки.
     if (saveTimer.current !== null) {
       window.clearTimeout(saveTimer.current);
       saveTimer.current = null;
     }
     setConfig(next);
-    try {
-      await invoke("save_config", { config: next });
-    } catch (err) {
-      console.error("Не удалось сохранить настройки WIST:", err);
-      setStatusIsError(true);
-      setStatusMsg(`Не удалось сохранить настройки: ${String(err)}`);
-    }
+    await invoke("save_config", { config: next });
   };
 
   const updateConfigDebounced = (next: LauncherConfig) => {
@@ -219,32 +212,19 @@ export default function App() {
 
   const handleOpenModsFolder = async () => {
     if (!config) return;
-    try {
-      await invoke("open_mods_folder", { gameVersion: config.selected_version });
-    } catch (err) {
-      setModMsg(String(err));
-    }
+    await invoke("open_mods_folder", { gameVersion: config.selected_version });
   };
 
   const handleOpenInstanceFolder = async () => {
     if (!config) return;
-    try {
-      await invoke("open_instance_folder", { gameVersion: config.selected_version });
-    } catch (err) {
-      setModMsg(String(err));
-    }
+    await invoke("open_instance_folder", { gameVersion: config.selected_version });
   };
 
   const handleClearCache = async () => {
     if (!config) return;
-    try {
-      await invoke("clear_version_cache", { gameVersion: config.selected_version });
-      setStatusIsError(false);
-      setStatusMsg("Кэш запуска сброшен");
-    } catch (err) {
-      setStatusIsError(true);
-      setStatusMsg(String(err));
-    }
+    await invoke("clear_version_cache", { gameVersion: config.selected_version });
+    setStatusIsError(false);
+    setStatusMsg("Кэш запуска сброшен");
   };
 
   const handleSearchMods = async (q = modQuery, ver = config?.selected_version || "1.21.4") => {
@@ -306,15 +286,11 @@ export default function App() {
 
   const handleDeleteMod = async (filename: string) => {
     if (!config) return;
-    try {
-      await invoke("delete_installed_mod", {
-        gameVersion: config.selected_version,
-        filename,
-      });
-      await refreshInstalledMods(config.selected_version);
-    } catch (err) {
-      setModMsg(String(err));
-    }
+    await invoke("delete_installed_mod", {
+      gameVersion: config.selected_version,
+      filename,
+    });
+    await refreshInstalledMods(config.selected_version);
   };
 
   const handleAddAccount = async () => {
@@ -330,14 +306,7 @@ export default function App() {
       setStatusMsg("Такой профиль уже существует");
       return;
     }
-    let acc: Account;
-    try {
-      acc = await invoke<Account>("create_offline_account", { username: clean });
-    } catch (err) {
-      setStatusIsError(true);
-      setStatusMsg(String(err));
-      return;
-    }
+    const acc = await invoke<Account>("create_offline_account", { username: clean });
     const next: LauncherConfig = {
       ...config,
       accounts: [...config.accounts, acc],
@@ -366,6 +335,14 @@ export default function App() {
     setStatusMsg("");
     setStatusIsError(false);
     setProgress({ stage: "Подготовка WIST Engine...", percent: 2 });
+
+    // Сбрасываем отложенный таймер сохранения (например, если только что двигали ползунок RAM)
+    if (saveTimer.current !== null) {
+      window.clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+      await invoke("save_config", { config }).catch(() => {});
+    }
+
     try {
       const res = await invoke<string>("launch_minecraft", {
         config,
@@ -373,10 +350,11 @@ export default function App() {
       });
       setStatusIsError(false);
       setStatusMsg(res);
-      setGameRunning(true);
     } catch (err) {
       setStatusIsError(true);
       setStatusMsg(String(err));
+      setProgress(null);
+      setGameRunning(false);
     } finally {
       setLaunching(false);
     }
@@ -392,13 +370,8 @@ export default function App() {
 
   const handleAutoJava = async () => {
     if (!config) return;
-    try {
-      const detected = await invoke<string>("auto_detect_java");
-      await updateConfig({ ...config, java_path: detected });
-    } catch (err) {
-      setStatusIsError(true);
-      setStatusMsg(`Автопоиск Java не удался: ${String(err)}`);
-    }
+    const detected = await invoke<string>("auto_detect_java");
+    await updateConfig({ ...config, java_path: detected });
   };
 
   const minimizeWindow = () => getCurrentWindow().minimize();
@@ -413,7 +386,7 @@ export default function App() {
         <div className="titlebar-brand" data-tauri-drag-region>
           <span className="brand-dot" />
           <span>WIST LAUNCHER</span>
-          <span className="version-pill">v0.4.0</span>
+          <span className="version-pill">v0.4.1</span>
         </div>
 
         <div className="window-controls">
@@ -658,7 +631,13 @@ export default function App() {
               {(progress || statusMsg) && (
                 <div className="glass-card" style={{ padding: "12px 16px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
-                    <span style={{ color: "#e9d5ff", fontWeight: 600 }}>
+                    <span
+                      style={{
+                        color: !progress && statusIsError ? "#fca5a5" : "#e9d5ff",
+                        fontWeight: 600,
+                        whiteSpace: "pre-wrap",
+                      }}
+                    >
                       {progress ? progress.stage : statusMsg}
                     </span>
                     {progress && (
@@ -677,6 +656,7 @@ export default function App() {
                         color: statusIsError ? "#fca5a5" : "#6ee7b7",
                         marginTop: 6,
                         fontWeight: 600,
+                        whiteSpace: "pre-wrap",
                       }}
                     >
                       {statusMsg}
@@ -829,7 +809,8 @@ export default function App() {
               </div>
             </div>
           )}
-                    {tab === "mods" && config && (
+
+          {tab === "mods" && config && (
             <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 14, flex: 1 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
                 <div>

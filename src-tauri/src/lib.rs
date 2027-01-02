@@ -1,13 +1,14 @@
-use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
+﻿use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::Sha1;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
@@ -17,11 +18,11 @@ use tokio::sync::Semaphore;
 use std::os::windows::process::CommandExt;
 
 const DISCORD_APP_ID: &str = "1586301799336382537";
-// Ревизия кэша запуска (система launch_cache_v7_*): при смене формата аргументов
-// JVM/classpath повышаем ревизию, чтобы старые кэши не привели к ClassNotFoundException.
 const CURRENT_CACHE_REV: u8 = 9;
 const MAX_DOWNLOADS: usize = 12;
-const USER_AGENT: &str = "WIST-Launcher/0.4.0";
+const USER_AGENT: &str = "WIST-Launcher/0.4.1";
+
+static LAUNCH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 struct DiscordStatus {
@@ -31,6 +32,28 @@ struct DiscordStatus {
 }
 
 static DISCORD_STATE: OnceLock<Mutex<DiscordStatus>> = OnceLock::new();
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let mut log_path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
+        log_path.push("WIST-Launcher");
+        let _ = fs::create_dir_all(&log_path);
+        log_path.push("crash-launcher.log");
+
+        let msg = format!(
+            "[{}] PANIC: {}\n",
+            current_unix_ts(),
+            info
+        );
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let _ = f.write_all(msg.as_bytes());
+        }
+    }));
+}
 
 fn current_unix_ts() -> i64 {
     SystemTime::now()
@@ -51,55 +74,57 @@ fn update_discord_presence(details: &str, state: &str) {
 
 fn start_discord_worker() {
     let _ = DISCORD_STATE.set(Mutex::new(DiscordStatus {
-        details: "В меню WIST Launcher v0.4.0".to_string(),
+        details: "В меню WIST Launcher v0.4.1".to_string(),
         state: "Выбирает сборку Fabric".to_string(),
         start_ts: current_unix_ts(),
     }));
 
     std::thread::spawn(|| {
-        let mut client: Option<DiscordIpcClient> = None;
-        let mut last_sent = String::new();
+        let _ = std::panic::catch_unwind(|| {
+            let mut client: Option<DiscordIpcClient> = None;
+            let mut last_sent = String::new();
 
-        loop {
-            let snapshot = DISCORD_STATE
-                .get()
-                .and_then(|m| m.lock().ok().map(|s| s.clone()));
+            loop {
+                let snapshot = DISCORD_STATE
+                    .get()
+                    .and_then(|m| m.lock().ok().map(|s| s.clone()));
 
-            if let Some(st) = snapshot {
-                if client.is_none() {
-                    if let Ok(mut c) = DiscordIpcClient::new(DISCORD_APP_ID) {
-                        if c.connect().is_ok() {
-                            client = Some(c);
-                            last_sent.clear();
+                if let Some(st) = snapshot {
+                    if client.is_none() {
+                        if let Ok(mut c) = DiscordIpcClient::new(DISCORD_APP_ID) {
+                            if c.connect().is_ok() {
+                                client = Some(c);
+                                last_sent.clear();
+                            }
+                        }
+                    }
+
+                    if let Some(ref mut c) = client {
+                        let sig = format!("{}|{}", st.details, st.state);
+                        if sig != last_sent {
+                            let payload = activity::Activity::new()
+                                .details(&st.details)
+                                .state(&st.state)
+                                .timestamps(activity::Timestamps::new().start(st.start_ts))
+                                .assets(
+                                    activity::Assets::new()
+                                        .large_image("wist_logo")
+                                        .large_text("WIST Launcher • Ultra-Optimized"),
+                                );
+
+                            if c.set_activity(payload).is_ok() {
+                                last_sent = sig;
+                            } else {
+                                let _ = c.close();
+                                client = None;
+                            }
                         }
                     }
                 }
 
-                if let Some(ref mut c) = client {
-                    let sig = format!("{}|{}", st.details, st.state);
-                    if sig != last_sent {
-                        let payload = activity::Activity::new()
-                            .details(&st.details)
-                            .state(&st.state)
-                            .timestamps(activity::Timestamps::new().start(st.start_ts))
-                            .assets(
-                                activity::Assets::new()
-                                    .large_image("wist_logo")
-                                    .large_text("WIST Launcher • Ultra-Optimized"),
-                            );
-
-                        if c.set_activity(payload).is_ok() {
-                            last_sent = sig;
-                        } else {
-                            let _ = c.close();
-                            client = None;
-                        }
-                    }
-                }
+                std::thread::sleep(Duration::from_secs(5));
             }
-
-            std::thread::sleep(Duration::from_secs(5));
-        }
+        });
     });
 }
 
@@ -257,49 +282,12 @@ fn required_java_major(game_version: &str) -> u8 {
     }
 }
 
-async fn ensure_zulu_java(
+async fn try_download_zulu_major(
     client: &reqwest::Client,
-    game_version: &str,
+    major: u8,
+    runtime_dir: &Path,
     emit: &impl Fn(&str, u8),
 ) -> Result<String, String> {
-    let major = required_java_major(game_version);
-    let runtime_dir = get_base_dir()
-        .join("runtime")
-        .join(format!("zulu-{}", major));
-
-    let version_marker = runtime_dir.join(".version");
-    let path_marker = runtime_dir.join(".java-path");
-
-    // Быстрый путь: используем точный сохранённый путь, не сканируем Java заново.
-    let marker_ok = fs::read_to_string(&version_marker)
-        .map(|s| s.trim() == major.to_string())
-        .unwrap_or(false);
-
-    if marker_ok {
-        if let Ok(saved_path) = fs::read_to_string(&path_marker) {
-            let saved = PathBuf::from(saved_path.trim());
-            if saved.is_file() {
-                return Ok(saved.to_string_lossy().to_string());
-            }
-        }
-
-        // Однократное восстановление старого кэша без переустановки Java.
-        if let Some(found) = find_javaw_recursive(&runtime_dir) {
-            let _ = fs::write(&path_marker, found.to_string_lossy().as_bytes());
-            return Ok(found.to_string_lossy().to_string());
-        }
-    }
-
-    emit(
-        &format!("Автозагрузка быстрой Java Azul Zulu {}...", major),
-        3,
-    );
-
-    let _ = fs::remove_dir_all(&runtime_dir);
-    fs::create_dir_all(&runtime_dir).map_err(|e| e.to_string())?;
-
-    // Только стабильные GA-сборки без экспериментального CRaC:
-    // crac_supported=false в запросе + жёсткий фильтр по имени ("crac" исключён).
     let api_url = format!(
         "https://api.azul.com/metadata/v1/zulu/packages/?java_version={}&os=windows&arch=x86&hw_bitness=64&ext=zip&bundle_type=jre&javafx_bundled=false&crac_supported=false&release_status=ga&availability_types=CA&page_size=5",
         major
@@ -319,19 +307,15 @@ async fn ensure_zulu_java(
     let download_url = pkgs
         .as_array()
         .and_then(|arr| {
-            arr.iter().find(|item| {
-                let name = item["name"].as_str().unwrap_or("").to_lowercase();
-                let crac = item["crac_supported"].as_bool().unwrap_or(false);
-                // Гарантированно исключаем CRaC и не-Windows x64 артефакты.
-                !crac
-                    && !name.contains("crac")
-                    && !name.contains("arm64")
-                    && !name.contains("aarch64")
-                    && name.contains("win_x64")
-            })
+            arr.iter()
+                .find(|item| {
+                    let name = item["name"].as_str().unwrap_or("").to_lowercase();
+                    !name.contains("crac") && name.contains("win_x64")
+                })
+                .or_else(|| arr.first())
         })
         .and_then(|item| item["download_url"].as_str())
-        .ok_or_else(|| format!("Не найдена стабильная сборка Azul Zulu {} (без CRaC)", major))?
+        .ok_or_else(|| format!("Не найдена стабильная сборка Azul Zulu {}", major))?
         .to_string();
 
     let response = client
@@ -345,37 +329,120 @@ async fn ensure_zulu_java(
     let zip_bytes = response.bytes().await.map_err(|e| e.to_string())?;
     emit(&format!("Распаковка Azul Zulu {}...", major), 4);
 
-    let mut archive =
-        zip::ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| e.to_string())?;
+    let target_dir = runtime_dir.to_path_buf();
+    let found = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let mut archive =
+            zip::ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| e.to_string())?;
 
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
 
-        let outpath = match file.enclosed_name() {
-            Some(path) => runtime_dir.join(path),
-            None => continue,
-        };
+            let outpath = match file.enclosed_name() {
+                Some(path) => target_dir.join(path),
+                None => continue,
+            };
 
-        if file.name().ends_with('/') {
-            fs::create_dir_all(&outpath).map_err(|e| e.to_string())?;
-        } else {
-            if let Some(parent) = outpath.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            if file.name().ends_with('/') {
+                fs::create_dir_all(&outpath).map_err(|e| e.to_string())?;
+            } else {
+                if let Some(parent) = outpath.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+
+                let mut output = fs::File::create(&outpath).map_err(|e| e.to_string())?;
+                std::io::copy(&mut file, &mut output).map_err(|e| e.to_string())?;
+            }
+        }
+
+        find_javaw_recursive(&target_dir)
+            .ok_or_else(|| "javaw.exe не найден после распаковки Azul Zulu".to_string())
+    })
+    .await
+    .map_err(|e| format!("Ошибка фоновой распаковки Java: {}", e))??;
+
+    Ok(found.to_string_lossy().to_string())
+}
+
+async fn ensure_zulu_java(
+    client: &reqwest::Client,
+    game_version: &str,
+    emit: &impl Fn(&str, u8),
+) -> Result<String, String> {
+    let preferred_major = required_java_major(game_version);
+    let majors_to_try: Vec<u8> = if preferred_major == 25 {
+        vec![25, 21]
+    } else {
+        vec![preferred_major]
+    };
+
+    for major in &majors_to_try {
+        let runtime_dir = get_base_dir()
+            .join("runtime")
+            .join(format!("zulu-{}", major));
+
+        let version_marker = runtime_dir.join(".version");
+        let path_marker = runtime_dir.join(".java-path");
+
+        let marker_ok = fs::read_to_string(&version_marker)
+            .map(|s| s.trim() == major.to_string())
+            .unwrap_or(false);
+
+        if marker_ok {
+            if let Ok(saved_path) = fs::read_to_string(&path_marker) {
+                let saved = PathBuf::from(saved_path.trim());
+                if saved.is_file() {
+                    return Ok(saved.to_string_lossy().to_string());
+                }
             }
 
-            let mut output = fs::File::create(&outpath).map_err(|e| e.to_string())?;
-            std::io::copy(&mut file, &mut output).map_err(|e| e.to_string())?;
+            if let Some(found) = find_javaw_recursive(&runtime_dir) {
+                let _ = fs::write(&path_marker, found.to_string_lossy().as_bytes());
+                return Ok(found.to_string_lossy().to_string());
+            }
         }
     }
 
-    let found = find_javaw_recursive(&runtime_dir)
-        .ok_or_else(|| "javaw.exe не найден после распаковки Azul Zulu".to_string())?;
+    let mut last_err = String::new();
+    for major in majors_to_try {
+        let runtime_dir = get_base_dir()
+            .join("runtime")
+            .join(format!("zulu-{}", major));
 
-    fs::write(&version_marker, major.to_string()).map_err(|e| e.to_string())?;
-    fs::write(&path_marker, found.to_string_lossy().as_bytes())
-        .map_err(|e| e.to_string())?;
+        emit(
+            &format!("Автозагрузка быстрой Java Azul Zulu {}...", major),
+            3,
+        );
 
-    Ok(found.to_string_lossy().to_string())
+        // Очищаем только если внутри нет заблокированного запущенного javaw.exe
+        if runtime_dir.exists() {
+            if fs::remove_dir_all(&runtime_dir).is_err() {
+                if let Some(existing) = find_javaw_recursive(&runtime_dir) {
+                    return Ok(existing.to_string_lossy().to_string());
+                }
+                return Err(format!(
+                    "Папка {} занята запущенным процессом Java. Закрой игру и попробуй снова.",
+                    runtime_dir.display()
+                ));
+            }
+        }
+
+        fs::create_dir_all(&runtime_dir).map_err(|e| e.to_string())?;
+
+        match try_download_zulu_major(client, major, &runtime_dir, emit).await {
+            Ok(java_path) => {
+                let version_marker = runtime_dir.join(".version");
+                let path_marker = runtime_dir.join(".java-path");
+                let _ = fs::write(&version_marker, major.to_string());
+                let _ = fs::write(&path_marker, java_path.as_bytes());
+                return Ok(java_path);
+            }
+            Err(err) => {
+                last_err = err;
+            }
+        }
+    }
+
+    Err(last_err)
 }
 
 fn default_config() -> LauncherConfig {
@@ -425,7 +492,7 @@ fn save_config(config: LauncherConfig) -> Result<(), String> {
     let cfg_path = get_base_dir().join("config.json");
     let json = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
 
-    let temp_path = cfg_path.with_extension("json.part");
+    let temp_path = cfg_path.with_extension(format!("json.{}.part", std::process::id()));
     fs::write(&temp_path, json).map_err(|e| e.to_string())?;
 
     if cfg_path.exists() {
@@ -688,6 +755,28 @@ async fn install_modrinth_mod(
 
     fs::create_dir_all(&mods_dir).map_err(|e| e.to_string())?;
 
+    // Удаляем старую версию того же мода, если она уже лежит в папке mods (защита от Duplicate mods found)
+    let prefix_key = filename
+        .split(|c: char| c == '-' || c == '_' || c == '+')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+
+    if prefix_key.len() >= 4 {
+        if let Ok(entries) = fs::read_dir(&mods_dir) {
+            for entry in entries.flatten() {
+                if let Some(existing_name) = entry.file_name().to_str() {
+                    if existing_name.ends_with(".jar")
+                        && existing_name != filename
+                        && existing_name.to_lowercase().starts_with(&prefix_key)
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+
     let target = mods_dir.join(&filename);
     let response = client
         .get(file_url)
@@ -714,7 +803,6 @@ async fn install_modrinth_mod(
 
     Ok(filename)
 }
-
 #[tauri::command]
 fn list_installed_mods(game_version: String) -> Vec<String> {
     if !safe_version(&game_version) {
@@ -801,10 +889,15 @@ async fn download_if_missing_sha1(
 
         if valid_size {
             if let Some(expected) = expected_sha1 {
-                if sha1_file(path)
+                let path_clone = path.to_path_buf();
+                let sha_ok = tokio::task::spawn_blocking(move || sha1_file(&path_clone))
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
                     .map(|actual| actual.eq_ignore_ascii_case(expected))
-                    .unwrap_or(false)
-                {
+                    .unwrap_or(false);
+
+                if sha_ok {
                     return Ok(());
                 }
             } else {
@@ -906,21 +999,17 @@ fn maven_to_path(coords: &str) -> Option<String> {
 fn is_windows_x64_artifact(path: &str) -> bool {
     let lower = path.to_lowercase();
 
-    // Строго Windows x64: любые чужие платформы/архитектуры исключаются полностью,
-    // иначе в classpath попадают несовместимые jar/dll и игра падает при запуске.
     if lower.contains("arm64") || lower.contains("aarch64") {
         return false;
     }
 
-    if lower.contains("linux")
-        || lower.contains("macos")
-        || lower.contains("osx")
-        || lower.contains("-mac")
+    if lower.contains("natives-linux")
+        || lower.contains("natives-macos")
+        || lower.contains("natives-osx")
     {
         return false;
     }
 
-    // 32-битные natives-windows-x86 без отметки x86_64/amd64 не подходят.
     if lower.contains("natives-windows-x86") && !lower.contains("x86_64") {
         return false;
     }
@@ -929,41 +1018,35 @@ fn is_windows_x64_artifact(path: &str) -> bool {
 }
 
 fn java_argfile_quote(value: &str) -> String {
-    // Java launcher argument files читаются в UTF-8. Пути Windows с кириллицей
-    // ("C:\Users\ПК\...") передаются как есть внутри двойных кавычек — экранируем
-    // только сами двойные кавычки, обратные слеши в путях сохраняем без изменений.
-    let escaped = value.replace('"', "\\\"");
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{}\"", escaped)
 }
 
-// КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ (ClassNotFoundException: KnotClient):
-// Все аргументы JVM и игры (-cp со всем classpath, -Xmx, --username и т.д.)
-// пишутся в UTF-8 @argfile launch_args.txt и передаются одной короткой строкой
-// "@launch_args.txt". Переменная среды CLASSPATH больше не используется:
-// на Windows она обрезается на лимите 32 767 символов, из-за чего classpath
-// терялся целиком и KnotClient не находилось. Аргумент-файл не имеет такого
-// лимита и корректно переносит кириллические пути.
-fn write_launch_argfile(
-    instance_dir: &Path,
-    args: &[String],
-) -> Result<PathBuf, String> {
+fn cleanup_old_argfiles(instance_dir: &Path) {
+    if let Ok(entries) = fs::read_dir(instance_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with("wist-classpath-") && name.ends_with(".args") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+}
+
+fn write_classpath_argfile(instance_dir: &Path, classpath: &str) -> Result<PathBuf, String> {
+    cleanup_old_argfiles(instance_dir);
+
     let unique = format!(
-        "launch_args-{}-{}.txt",
+        "wist-classpath-{}-{}.args",
         std::process::id(),
         current_unix_ts()
     );
     let path = instance_dir.join(unique);
-    let content = args
-        .iter()
-        .map(|arg| format!("{}\n", java_argfile_quote(arg)))
-        .collect::<String>();
+    let content = format!("-cp\n{}\n", java_argfile_quote(classpath));
 
     fs::write(&path, content.as_bytes()).map_err(|e| {
-        format!(
-            "Не удалось создать Java argument file {}: {}",
-            path.display(),
-            e
-        )
+        format!("Не удалось создать Java argument file {}: {}", path.display(), e)
     })?;
 
     Ok(path)
@@ -1038,7 +1121,7 @@ async fn fetch_json_cached(
             }
 
             if let Ok(serialized) = serde_json::to_vec(&value) {
-                let temp = cache_path.with_extension("json.part");
+                let temp = cache_path.with_extension(format!("json.{}.part", std::process::id()));
                 if fs::write(&temp, serialized).is_ok() {
                     let _ = fs::rename(&temp, cache_path);
                 }
@@ -1056,12 +1139,28 @@ async fn fetch_json_cached(
     }
 }
 
+struct LaunchGuard;
+
+impl Drop for LaunchGuard {
+    fn drop(&mut self) {
+        LAUNCH_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
 #[tauri::command]
 async fn launch_minecraft(
     app: AppHandle,
     mut config: LauncherConfig,
     server_address: Option<String>,
 ) -> Result<String, String> {
+    if LAUNCH_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Запуск уже выполняется, подожди пару секунд...".to_string());
+    }
+    let _guard = LaunchGuard;
+
     let game_version = config.selected_version.trim().to_string();
 
     if !safe_version(&game_version) {
@@ -1124,8 +1223,6 @@ async fn launch_minecraft(
         .build()
         .map_err(|e| e.to_string())?;
 
-    // Java проверяется отдельно от профиля Minecraft.
-    // При повторном запуске путь берётся из .java-path без обхода папок.
     let java_bin = if config.auto_java || config.java_path.trim().is_empty() {
         ensure_zulu_java(&client, &game_version, &emit).await?
     } else {
@@ -1137,7 +1234,8 @@ async fn launch_minecraft(
                 custom_java.display()
             ));
         }
-                custom_java.to_string_lossy().to_string()
+
+        custom_java.to_string_lossy().to_string()
     };
 
     emit("Проверка кэша WIST...", 8);
@@ -1204,8 +1302,6 @@ async fn launch_minecraft(
         }
     };
 
-    // Проверяем наличие индекса и объектов ассетов.
-    // Существующие объекты повторно не скачиваем и не хешируем.
     let index_path = assets_dir
         .join("indexes")
         .join(format!("{}.json", profile.asset_index_id));
@@ -1300,80 +1396,85 @@ async fn launch_minecraft(
         return Err("Имя игрока не может быть пустым".to_string());
     }
 
-        let base_prefix = format!("{}\\", base_dir.to_string_lossy());
-    let classpath = profile
-        .classpath
-        .iter()
-        .map(|p| p.strip_prefix(&base_prefix).unwrap_or(p).to_string())
-        .collect::<Vec<_>>()
-        .join(";");
-
-    let mut args: Vec<String> = Vec::new();
+    let classpath = profile.classpath.join(";");
+    let classpath_argfile = write_classpath_argfile(&instance_dir, &classpath)?;
 
     let max_ram = config.ram_mb.clamp(1024, 32768);
     let min_ram = (max_ram / 4).clamp(512, 2048).min(max_ram);
 
-    args.push(format!("-Xmx{}M", max_ram));
-    args.push(format!("-Xms{}M", min_ram));
-    args.push("-XX:+UseG1GC".to_string());
-    args.push("-XX:MaxGCPauseMillis=40".to_string());
-    args.push("-XX:MaxDirectMemorySize=1024M".to_string());
-    args.push("-Dorg.lwjgl.util.NoChecks=true".to_string());
-    args.push("-Djava.net.preferIPv4Stack=true".to_string());
-    args.push("-Dnetworkaddress.cache.ttl=30".to_string());
-    args.push(format!(
-        "-Djava.library.path={}",
-        natives_dir.to_string_lossy()
-    ));
-    args.push("-Dminecraft.launcher.brand=WIST-Launcher".to_string());
-    args.push("-Dminecraft.launcher.version=0.4.0".to_string());
+    let mut command = Command::new(&java_bin);
+
+    command
+        .current_dir(&instance_dir)
+        .arg(format!("@{}", classpath_argfile.to_string_lossy()))
+        .arg(format!("-Xmx{}M", max_ram))
+        .arg(format!("-Xms{}M", min_ram))
+        .arg("-XX:+UseG1GC")
+        .arg("-XX:+ParallelRefProcEnabled")
+        .arg("-XX:+UseStringDeduplication")
+        .arg("-Djava.net.preferIPv4Stack=true")
+        .arg("-Djava.net.preferIPv4Addresses=true")
+        .arg("-Dnetworkaddress.cache.ttl=30")
+        .arg(format!(
+            "-Djava.library.path={}",
+            natives_dir.to_string_lossy()
+        ))
+        .arg("-Dminecraft.launcher.brand=WIST-Launcher")
+        .arg("-Dminecraft.launcher.version=0.4.1");
 
     if required_java_major(&game_version) >= 25 {
-        args.push("--enable-native-access=ALL-UNNAMED".to_string());
+        command.arg("--enable-native-access=ALL-UNNAMED");
     }
 
     let wist_core_versioned = core_dir.join(format!("wist-core-{}.jar", game_version));
     let wist_core_universal = core_dir.join("wist-core.jar");
 
     if wist_core_versioned.is_file() {
-        args.push(format!(
+        command.arg(format!(
             "-Dfabric.addMods={}",
             wist_core_versioned.to_string_lossy()
         ));
     } else if wist_core_universal.is_file() {
-        args.push(format!(
+        command.arg(format!(
             "-Dfabric.addMods={}",
             wist_core_universal.to_string_lossy()
         ));
     }
 
+    // Передаём безопасные JVM-аргументы Fabric (включая --add-opens / --add-exports для новых версий)
     for extra in &profile.extra_jvm_args {
         let value = extra.trim();
-
+        if value.is_empty() || value.starts_with("-Xmx") || value.starts_with("-Xms") || value == "-cp" {
+            continue;
+        }
         if value.starts_with("-DFabricMcEmu=") {
-            args.push("-DFabricMcEmu=net.minecraft.client.main.Main".to_string());
+            command.arg("-DFabricMcEmu=net.minecraft.client.main.Main");
+        } else if value.starts_with("-D")
+            || value.starts_with("--add-opens=")
+            || value.starts_with("--add-exports=")
+        {
+            command.arg(value);
         }
     }
 
-    args.push("-cp".to_string());
-    args.push(classpath);
-    args.push(profile.main_class.clone());
-    args.push("--username".to_string());
-    args.push(active_account.username.clone());
-    args.push("--version".to_string());
-    args.push(format!("WIST-Fabric-{}", game_version));
-    args.push("--gameDir".to_string());
-    args.push(instance_dir.to_string_lossy().to_string());
-    args.push("--assetsDir".to_string());
-    args.push(assets_dir.to_string_lossy().to_string());
-    args.push("--assetIndex".to_string());
-    args.push(profile.asset_index_id.clone());
-    args.push("--uuid".to_string());
-    args.push(active_account.uuid.clone());
-    args.push("--accessToken".to_string());
-    args.push("0".to_string());
-    args.push("--userType".to_string());
-    args.push("legacy".to_string());
+    command
+        .arg(&profile.main_class)
+        .arg("--username")
+        .arg(&active_account.username)
+        .arg("--version")
+        .arg(format!("WIST-Fabric-{}", game_version))
+        .arg("--gameDir")
+        .arg(instance_dir.to_string_lossy().to_string())
+        .arg("--assetsDir")
+        .arg(assets_dir.to_string_lossy().to_string())
+        .arg("--assetIndex")
+        .arg(&profile.asset_index_id)
+        .arg("--uuid")
+        .arg(&active_account.uuid)
+        .arg("--accessToken")
+        .arg("0")
+        .arg("--userType")
+        .arg("legacy");
 
     let mut discord_detail = format!("Играет в Minecraft {} (Fabric)", game_version);
 
@@ -1398,16 +1499,15 @@ async fn launch_minecraft(
                     _ => (server, None),
                 };
 
-                args.push("--server".to_string());
-                args.push(host.to_string());
+                command.arg("--server").arg(host);
 
                 if let Some(port) = port {
-                    args.push("--port".to_string());
-                    args.push(port.to_string());
+                    command.arg("--port").arg(port);
                 }
             } else {
-                args.push("--quickPlayMultiplayer".to_string());
-                args.push(server.to_string());
+                command
+                    .arg("--quickPlayMultiplayer")
+                    .arg(server);
             }
         }
     }
@@ -1418,38 +1518,42 @@ async fn launch_minecraft(
     let stderr_file = fs::File::create(&stderr_path).ok();
     let stdout_file = fs::File::create(&stdout_path).ok();
 
-       let mut command = Command::new(&java_bin);
+    command.stderr(
+        stderr_file
+            .map(Stdio::from)
+            .unwrap_or(Stdio::null()),
+    );
 
-    command
-        .current_dir(&base_dir)
-        .args(&args)
-        .stderr(
-            stderr_file
-                .map(Stdio::from)
-                .unwrap_or(Stdio::null()),
-        )
-        .stdout(
-            stdout_file
-                .map(Stdio::from)
-                .unwrap_or(Stdio::null()),
-        );
+    command.stdout(
+        stdout_file
+            .map(Stdio::from)
+            .unwrap_or(Stdio::null()),
+    );
 
     #[cfg(target_os = "windows")]
-    if config.high_priority {
-        command.creation_flags(0x00008000);
+    {
+        // CREATE_NEW_PROCESS_GROUP (0x00000200) отвязывает javaw.exe от закрытия окна лаунчера.
+        let mut flags: u32 = 0x00000200;
+        if config.high_priority {
+            flags |= 0x00008000; // ABOVE_NORMAL_PRIORITY_CLASS
+        }
+        command.creation_flags(flags);
     }
+
+    emit("Запуск игрового процесса...", 98);
 
     let mut child = command.spawn().map_err(|e| {
         format!(
-            "Не удалось запустить Java ({}). Ошибка: {}",
+            "Не удалось запустить Java по пути {}: {}",
             java_bin, e
         )
     })?;
 
+    // Короткая проверка раннего падения JVM без удаления @argfile (HDD может читать файл дольше 900мс)
     tokio::time::sleep(Duration::from_millis(900)).await;
 
     if let Ok(Some(status)) = child.try_wait() {
-
+        let _ = fs::remove_file(&classpath_argfile);
         let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
         let details = if stderr.trim().is_empty() {
             "JVM завершилась сразу после запуска. Подробности отсутствуют.".to_string()
@@ -1481,8 +1585,15 @@ async fn launch_minecraft(
     );
 
     if config.close_on_launch {
-        app.exit(0);
-    } else if let Some(window) = app.get_webview_window("main") {
+        let app_exit = app.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            app_exit.exit(0);
+        });
+        return Ok("Minecraft запущен!".to_string());
+    }
+
+    if let Some(window) = app.get_webview_window("main") {
         let _ = window.minimize();
     }
 
@@ -1490,6 +1601,7 @@ async fn launch_minecraft(
 
     std::thread::spawn(move || {
         let exit_status = child.wait();
+        let _ = fs::remove_file(&classpath_argfile);
 
         let _ = app_clone.emit("game-state", false);
 
@@ -1504,7 +1616,7 @@ async fn launch_minecraft(
         }
 
         update_discord_presence(
-            "В меню WIST Launcher v0.4.0",
+            "В меню WIST Launcher v0.4.1",
             "Выбирает сборку Fabric",
         );
 
@@ -1654,38 +1766,10 @@ async fn build_and_cache_profile(
                 None => continue,
             };
 
-            // Fabric-профили могут содержать rules с os.name != windows —
-            // такие артефакты в Windows x64 classpath не попадают.
-            if let Some(rules) = library["rules"].as_array() {
-                let mut allowed = true;
-
-                for rule in rules {
-                    let os_name = rule["os"]["name"].as_str();
-
-                    let os_matches = os_name
-                        .map(|n| n == "windows")
-                        .unwrap_or(true);
-
-                    if os_matches {
-                        allowed = rule["action"].as_str() == Some("allow");
-                    }
-                }
-
-                if !allowed {
-                    continue;
-                }
-            }
-
             let relative = match maven_to_path(name) {
                 Some(path) => path,
                 None => continue,
             };
-
-            // В classpath попадают строго Windows x64 артефакты:
-            // arm64 / aarch64 / x86 (32-bit) / linux / macos исключены.
-            if !is_windows_x64_artifact(&relative) {
-                continue;
-            }
 
             if !seen_libraries.insert(relative.clone()) {
                 continue;
@@ -1734,30 +1818,31 @@ async fn build_and_cache_profile(
 
     if let Some(mojang_libraries) = version_json["libraries"].as_array() {
         for library in mojang_libraries {
-            // Реализация ordered rules: последнее подходящее правило определяет действие.
             let mut allowed = true;
 
             if let Some(rules) = library["rules"].as_array() {
-                allowed = false;
+                if !rules.is_empty() {
+                    allowed = false;
 
-                for rule in rules {
-                    let os_name = rule["os"]["name"].as_str();
+                    for rule in rules {
+                        let os_name = rule["os"]["name"].as_str();
 
-                    let os_matches = os_name
-                        .map(|name| name == "windows")
-                        .unwrap_or(true);
+                        let os_matches = os_name
+                            .map(|name| name == "windows")
+                            .unwrap_or(true);
 
-                    let arch_matches = rule["os"]["arch"]
-                        .as_str()
-                        .map(|arch| {
-                            arch == "x86_64"
-                                || arch == "amd64"
-                                || arch == "x86"
-                        })
-                        .unwrap_or(true);
+                        let arch_matches = rule["os"]["arch"]
+                            .as_str()
+                            .map(|arch| {
+                                arch == "x86_64"
+                                    || arch == "amd64"
+                                    || arch == "x86"
+                            })
+                            .unwrap_or(true);
 
-                    if os_matches && arch_matches {
-                        allowed = rule["action"].as_str() == Some("allow");
+                        if os_matches && arch_matches {
+                            allowed = rule["action"].as_str() == Some("allow");
+                        }
                     }
                 }
             }
@@ -1878,7 +1963,6 @@ async fn build_and_cache_profile(
             .map_err(|e| format!("Задача загрузки библиотеки завершилась с ошибкой: {}", e))??;
     }
 
-    // Пересоздаём natives, если нет валидного маркера и DLL.
     let natives_marker = natives_dir.join(".extracted");
 
     let natives_valid = natives_marker.is_file()
@@ -1896,104 +1980,89 @@ async fn build_and_cache_profile(
             .unwrap_or(false);
 
     if !natives_valid {
-        let _ = fs::remove_file(&natives_marker);
+        let natives_dir_owned = natives_dir.to_path_buf();
+        let natives_marker_owned = natives_marker.clone();
+        let archives_owned = native_archives.clone();
 
-        if let Ok(entries) = fs::read_dir(natives_dir) {
-            for entry in entries.flatten() {
-                if entry.path().extension().and_then(|ext| ext.to_str())
-                    .map(|ext| ext.eq_ignore_ascii_case("dll"))
-                    .unwrap_or(false)
-                {
-                    let _ = fs::remove_file(entry.path());
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let _ = fs::remove_file(&natives_marker_owned);
+
+            if let Ok(entries) = fs::read_dir(&natives_dir_owned) {
+                for entry in entries.flatten() {
+                    if entry
+                        .path()
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(|ext| ext.eq_ignore_ascii_case("dll"))
+                        .unwrap_or(false)
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
                 }
             }
-        }
 
-        let mut extracted_any = false;
+            let mut extracted_any = false;
 
-        for archive_path in &native_archives {
-            if !archive_path.is_file() {
-                continue;
-            }
-
-            let bytes = fs::read(archive_path).map_err(|e| {
-                format!(
-                    "Не удалось прочитать natives-архив {}: {}",
-                    archive_path.display(),
-                    e
-                )
-            })?;
-
-            let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| {
-                format!(
-                    "Повреждён natives-архив {}: {}",
-                    archive_path.display(),
-                    e
-                )
-            })?;
-
-            for index in 0..archive.len() {
-                let mut file = archive.by_index(index).map_err(|e| e.to_string())?;
-                let entry_name = file.name().to_string();
-
-                if !entry_name.to_lowercase().ends_with(".dll") {
+            for archive_path in &archives_owned {
+                if !archive_path.is_file() {
                     continue;
                 }
 
-                let filename = Path::new(&entry_name)
-                    .file_name()
-                    .ok_or("Некорректное имя DLL в natives-архиве")?;
+                let bytes = fs::read(archive_path).map_err(|e| {
+                    format!(
+                        "Не удалось прочитать natives-архив {}: {}",
+                        archive_path.display(),
+                        e
+                    )
+                })?;
 
-                let output_path = natives_dir.join(filename);
+                let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| {
+                    format!(
+                        "Повреждён natives-архив {}: {}",
+                        archive_path.display(),
+                        e
+                    )
+                })?;
 
-                let mut output = fs::File::create(&output_path)
-                    .map_err(|e| e.to_string())?;
+                for index in 0..archive.len() {
+                    let mut file = archive.by_index(index).map_err(|e| e.to_string())?;
+                    let entry_name = file.name().to_string();
 
-                std::io::copy(&mut file, &mut output)
-                    .map_err(|e| e.to_string())?;
+                    if !entry_name.to_lowercase().ends_with(".dll") {
+                        continue;
+                    }
 
-                extracted_any = true;
+                    let filename = Path::new(&entry_name)
+                        .file_name()
+                        .ok_or("Некорректное имя DLL в natives-архиве")?;
+
+                    let output_path = natives_dir_owned.join(filename);
+
+                    let mut output =
+                        fs::File::create(&output_path).map_err(|e| e.to_string())?;
+
+                    std::io::copy(&mut file, &mut output).map_err(|e| e.to_string())?;
+
+                    extracted_any = true;
+                }
             }
-        }
 
-        if !extracted_any && !native_archives.is_empty() {
-            return Err(
-                "Архивы natives загружены, но DLL не удалось извлечь".to_string()
-            );
-        }
+            if !extracted_any && !archives_owned.is_empty() {
+                return Err(
+                    "Архивы natives загружены, но DLL не удалось извлечь".to_string()
+                );
+            }
 
-        if extracted_any {
-            fs::write(&natives_marker, "ok")
-                .map_err(|e| e.to_string())?;
-        }
+            if extracted_any {
+                fs::write(&natives_marker_owned, "ok").map_err(|e| e.to_string())?;
+            }
+
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Ошибка распаковки natives: {}", e))??;
     }
 
-    // Гарантируем, что fabric-loader не потерялся в classpath (иначе —
-    // ClassNotFoundException: KnotClient). Если профиль Fabric его не вернул,
-    // добавляем loader вручную по той же Maven-схеме.
-    let loader_coord = format!("net.fabricmc:fabric-loader:{}", loader_version);
-    let has_loader = classpath
-        .iter()
-        .any(|p| p.to_lowercase().contains("fabric-loader"));
-
-    if !has_loader {
-        if let Some(relative) = maven_to_path(&loader_coord) {
-            let target = libs_dir.join(&relative);
-
-            download_if_missing_sha1(
-                client,
-                &format!("{}{}", default_maven, relative),
-                &target,
-                None,
-            )
-            .await?;
-
-            classpath.push(target.to_string_lossy().to_string());
-        }
-    }
-
-    // client.jar всегда последним в classpath — путь к нему не теряется.
-    classpath.retain(|p| p != &client_jar.to_string_lossy().to_string());
     classpath.push(client_jar.to_string_lossy().to_string());
 
     emit("Подготовка индекса ресурсов...", 62);
@@ -2047,7 +2116,6 @@ async fn build_and_cache_profile(
                 .join(&prefix)
                 .join(&hash);
 
-            // Пропускаем уже существующие объекты.
             if target.is_file()
                 && fs::metadata(&target)
                     .map(|m| m.len() > 0)
@@ -2135,7 +2203,7 @@ async fn build_and_cache_profile(
     let serialized = serde_json::to_vec_pretty(&cache)
         .map_err(|e| e.to_string())?;
 
-    let temp_cache = cache_file.with_extension("json.part");
+    let temp_cache = cache_file.with_extension(format!("json.{}.part", std::process::id()));
 
     fs::write(&temp_cache, serialized)
         .map_err(|e| format!("Не удалось записать кэш запуска: {}", e))?;
@@ -2155,6 +2223,7 @@ async fn build_and_cache_profile(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_panic_hook();
     start_discord_worker();
 
     tauri::Builder::default()
@@ -2176,3 +2245,9 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
+
+
+
+
+
