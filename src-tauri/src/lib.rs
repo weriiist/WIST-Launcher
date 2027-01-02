@@ -1397,7 +1397,7 @@ async fn launch_minecraft(
     }
 
     let classpath = profile.classpath.join(";");
-    let classpath_argfile = write_classpath_argfile(&instance_dir, &classpath)?;
+    cleanup_old_argfiles(&instance_dir);
 
     let max_ram = config.ram_mb.clamp(1024, 32768);
     let min_ram = (max_ram / 4).clamp(512, 2048).min(max_ram);
@@ -1406,7 +1406,7 @@ async fn launch_minecraft(
 
     command
         .current_dir(&instance_dir)
-        .arg(format!("@{}", classpath_argfile.to_string_lossy()))
+        .env("CLASSPATH", &classpath)
         .arg(format!("-Xmx{}M", max_ram))
         .arg(format!("-Xms{}M", min_ram))
         .arg("-XX:+UseG1GC")
@@ -1553,7 +1553,7 @@ async fn launch_minecraft(
     tokio::time::sleep(Duration::from_millis(900)).await;
 
     if let Ok(Some(status)) = child.try_wait() {
-        let _ = fs::remove_file(&classpath_argfile);
+        
         let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
         let details = if stderr.trim().is_empty() {
             "JVM завершилась сразу после запуска. Подробности отсутствуют.".to_string()
@@ -1601,7 +1601,7 @@ async fn launch_minecraft(
 
     std::thread::spawn(move || {
         let exit_status = child.wait();
-        let _ = fs::remove_file(&classpath_argfile);
+        
 
         let _ = app_clone.emit("game-state", false);
 
@@ -2245,6 +2245,7 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
 
 
 
